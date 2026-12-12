@@ -1972,10 +1972,12 @@
                                 <div class="flex justify-between items-center py-2.5 px-3 rounded-xl hover:bg-white/50 transition">
                                     <div class="flex-1 pr-2">
                                         <span class="text-sm block text-slate-600 dark:text-slate-300">后台保活</span>
-                                        <span v-if="settings.bgKeepAlive" class="text-[10px] text-emerald-500 flex items-center gap-1 mt-1">
-                                            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>已开启
+                                        <span v-if="settings.bgKeepAlive && keepAliveActive" class="text-[10px] text-emerald-500 flex items-center gap-1 mt-1">
+                                            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>运行中（循环播放无声音频）
                                         </span>
-                                        <span class="text-[10px] text-muted block mt-0.5">网页无法真正常驻后台；后台消息由系统推送提醒，铃声为系统通知音</span>
+                                        <span v-else-if="settings.bgKeepAlive" class="text-[10px] text-amber-500 block mt-1">已开启，请点一下屏幕任意位置来启动</span>
+                                        <span class="text-[10px] text-muted block mt-0.5">开启后会占用音频通道（可能暂停其它 App 的音乐），通知栏会出现播放控件。后台消息仍由系统推送兜底</span>
+                                        <button @click.prevent="testPush" class="text-[11px] mt-1.5 px-2.5 py-1 rounded-lg bg-white/70 border border-white/80 text-slate-600 active:scale-95 transition">测试后台推送</button>
                                     </div>
                                     <input type="checkbox" v-model="settings.bgKeepAlive" class="reply-checkbox">
                                 </div>
@@ -3766,21 +3768,105 @@ window.addEventListener('pageshow', () => {
     }
 });
 (function() {
-    // 不再使用静音音频、MediaSession、Wake Lock 或隐藏 AudioContext 伪造后台保活。
-    // 这些机制会与手机正在播放的其它媒体争夺音频焦点，也无法可靠阻止 Android 挂起网页。
-    // 真正的后台主动消息由 Cloudflare Cron + OneSignal 负责。
+    // ===== 后台保活：循环播放一段“听不见”的音频 =====
+    // 手机系统会把“正在播放媒体”的网页当作前台媒体 App，不再冻结它，页面里的定时器和回复才能在后台继续跑。
+    // 代价：占用音频通道（可能暂停别的 App 的音乐）、通知栏会出现播放控件、耗电略增。
+    // 系统规定：必须由你点一下屏幕才允许开始播放，所以每次重新打开 App 后，点一下任意位置即可启动。
+    let audioEl = null, wantPlay = false, retryId = null, gestureBound = false;
+
+    const makeSilentWavUrl = () => {
+        // 16 位单声道 8kHz、2 秒；每个采样只有 ±1（约 -90dB，人耳听不到），
+        // 比纯 0 更不容易被浏览器判定为“静音而不算播放”
+        const rate = 8000, secs = 2, n = rate * secs;
+        const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+        const w = (o, str) => { for (let k = 0; k < str.length; k++) v.setUint8(o + k, str.charCodeAt(k)); };
+        w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+        v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+        v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+        w(36, 'data'); v.setUint32(40, n * 2, true);
+        for (let k = 0; k < n; k++) v.setInt16(44 + k * 2, k % 2 ? 1 : -1, true);
+        return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+    };
+
+    const report = (active) => {
+        window.__keepAlivePlaying = !!active;
+        try { window.dispatchEvent(new CustomEvent('keepalive-state', { detail: !!active })); } catch (e) {}
+    };
+
+    const setMediaSession = () => {
+        if (!('mediaSession' in navigator)) return;
+        try {
+            navigator.mediaSession.metadata = new MediaMetadata({
+                title: '静语·星降', artist: '后台保持连接',
+                artwork: [{ src: location.origin + '/icon-192.png', sizes: '192x192' },
+                          { src: location.origin + '/icon-512.png', sizes: '512x512' }]
+            });
+            navigator.mediaSession.playbackState = 'playing';
+            navigator.mediaSession.setActionHandler('play', () => { wantPlay = true; start(); });
+            navigator.mediaSession.setActionHandler('pause', () => { wantPlay = false; audioEl && audioEl.pause(); });
+        } catch (e) {}
+    };
+
+    const ensureEl = () => {
+        if (audioEl) return audioEl;
+        audioEl = new Audio(makeSilentWavUrl());
+        audioEl.loop = true;
+        audioEl.preload = 'auto';
+        audioEl.setAttribute('playsinline', '');
+        audioEl.addEventListener('playing', () => { report(true); setMediaSession(); });
+        audioEl.addEventListener('pause', () => {
+            report(false);
+            // 被系统/电话/别的 App 抢走播放：想保活的话稍后自动重试
+            if (wantPlay && !retryId) retryId = setInterval(() => {
+                if (!wantPlay) { clearInterval(retryId); retryId = null; return; }
+                if (audioEl.paused) start(); else { clearInterval(retryId); retryId = null; }
+            }, 10000);
+        });
+        return audioEl;
+    };
+
+    const start = async () => {
+        if (!wantPlay) return;
+        try {
+            await ensureEl().play();
+        } catch (e) {
+            report(false);
+            bindGesture(); // 还没有用户手势：等你点一下屏幕
+        }
+    };
+
+    const bindGesture = () => {
+        if (gestureBound) return;
+        gestureBound = true;
+        const evs = ['pointerdown', 'touchend', 'click', 'keydown'];
+        const onGesture = async () => {
+            if (!wantPlay) return;
+            try {
+                await ensureEl().play();
+                evs.forEach(e => document.removeEventListener(e, onGesture, true));
+                gestureBound = false;
+            } catch (e) { /* 下次点击再试 */ }
+        };
+        evs.forEach(e => document.addEventListener(e, onGesture, true));
+    };
+
     const setKeepAlive = (enabled) => {
         __keepAliveEnabled = !!enabled;
-        if (__keepAliveEnabled) {
-            if (document.visibilityState === 'visible') window.__swStartPing?.();
-        } else {
-            window.__swStopPing?.();
+        wantPlay = __keepAliveEnabled;
+        if (wantPlay) { start(); }
+        else {
+            if (audioEl) audioEl.pause();
+            report(false);
+            if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = 'none'; } catch (e) {} }
         }
     };
     window.__setKeepAlive = setKeepAlive;
-    window.__silentAudio = null;
-    window.__silentAudioCtx = null;
-    window.__wl = null;
+
+    document.addEventListener('visibilitychange', () => {
+        if (wantPlay && audioEl && audioEl.paused) start();
+    });
+    // 等整段脚本（含计时器等）初始化完再启动
+    setTimeout(() => setKeepAlive(__keepAliveEnabled), 0);
 })();
 
 const workerCode = `
@@ -4947,6 +5033,8 @@ createApp({
             notebook: false, batchInput: false, selectiveExport: false, favorites: false, periodTracker: false,
             tarot: false, wordCloud: false, companion: false
         });
+        const keepAliveActive = ref(!!window.__keepAlivePlaying);
+        window.addEventListener('keepalive-state', (e) => { keepAliveActive.value = !!e.detail; });
         const showLetterCompose = ref(false); // 信笺面板里"写信"展开区是否打开
         const currentScreen = ref('home');
         const goHome = () => { currentScreen.value = 'home'; };
@@ -6159,9 +6247,101 @@ createApp({
 
         // 连续发送批次收集：用户在 BATCH_WAIT_MS 静默期内发送的多条消息会被视为"一个整体"，
         // 静默期结束后才统一触发一次自动回复，避免每条消息各自触发一轮回复导致对方一下子回复太多。
+        // ===== 回复保底：对方的“连续回复”在切后台后也不能中断，且一定有弹窗 =====
+        // 回复靠页面里的定时器，页面一进后台就会被冻结。做法：页面一直记着“这一批还剩哪几条没发”，
+        // 切后台的瞬间把剩下的内容和最迟时间交给 Cloudflare。页面自己在后台还活着、发出了一条，
+        // 就更新云端剩余内容；页面没发出，Worker 到点依次代发推送，并把内容存起来，下次打开补进聊天记录。
+        let replyPlan = null; // { id, lines: 还没发的内容, deadline, registered }
+        const newPlanId = () => 'rp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+        const pickFallbackLines = (n) => {
+            const pool = [...ungroupedReplies.value, ...replyGroups.value.flatMap(g => g.replies || [])]
+                .map(r => r && r.text).filter(Boolean);
+            if (!pool.length) return [];
+            const out = [];
+            for (let i = 0; i < n; i++) out.push(pool[Math.floor(Math.random() * pool.length)]);
+            return out;
+        };
+        const planSubId = () => window.OneSignal?.User?.PushSubscription?.id || cloudSubId.value || '';
+        const registerReplyPlan = () => {
+            const p = replyPlan;
+            if (!p || p.registered || !p.lines.length) return;
+            const sub = planSubId();
+            if (!sub) return;
+            p.registered = true;
+            cloudFetch('/api/reply-schedule', {
+                method: 'POST', keepalive: true,
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    deviceId: CLOUD_DEVICE_ID, subscriptionId: sub, id: p.id,
+                    title: chatDisplayName.value || '新消息', lines: p.lines.slice(0, 5),
+                    fireAt: Math.max(p.deadline, Date.now()) + 5000 // 留 5 秒给页面自己先发
+                })
+            }).catch(() => { if (replyPlan === p) p.registered = false; });
+        };
+        const unregisterReplyPlan = () => {
+            const p = replyPlan;
+            if (!p || !p.registered) return;
+            cloudFetch('/api/reply-cancel', {
+                method: 'POST', keepalive: true,
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ deviceId: CLOUD_DEVICE_ID, id: p.id })
+            }).catch(() => {});
+            p.registered = false;
+            p.id = newPlanId();
+        };
+        // 计划内容变了：撤掉云端旧的，若此刻在后台就重新登记
+        const refreshReplyPlan = () => {
+            unregisterReplyPlan();
+            if (document.visibilityState === 'hidden') registerReplyPlan();
+        };
+        const startReplyPlan = (deadline) => {
+            if (settings.pushNotify === false) return;
+            if (!replyPlan) replyPlan = { id: newPlanId(), lines: pickFallbackLines(2), deadline, registered: false };
+            else replyPlan.deadline = deadline;
+        };
+        const setReplyPlanCount = (count, deadline) => {
+            if (!replyPlan) startReplyPlan(deadline);
+            if (!replyPlan) return;
+            replyPlan.lines = pickFallbackLines(count);
+            replyPlan.deadline = deadline;
+            refreshReplyPlan();
+        };
+        const finishReplyPlan = () => { unregisterReplyPlan(); replyPlan = null; };
+        const consumeReplyPlan = (nextDeadline) => { // 页面自己发出了一条
+            if (!replyPlan) return;
+            replyPlan.lines.shift();
+            if (!replyPlan.lines.length) { finishReplyPlan(); return; }
+            replyPlan.deadline = nextDeadline;
+            refreshReplyPlan();
+        };
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') registerReplyPlan();
+            else unregisterReplyPlan();
+        });
+        window.addEventListener('pagehide', registerReplyPlan);
+
+        // 手动诊断：测试后台推送链路是否通（设置页按钮）
+        const testPush = async () => {
+            const perm = (typeof Notification !== 'undefined') ? Notification.permission : 'unsupported';
+            const sub = planSubId();
+            if (perm !== 'granted') { alert('通知权限未开启（当前：' + perm + '）。请在系统/浏览器设置里允许通知，iPhone 需先添加到主屏幕。'); return; }
+            if (!sub) { alert('还没有拿到推送订阅 ID。请稍等几秒，或关闭再重开设置里的“推送通知”开关后重试。'); return; }
+            try {
+                const res = await cloudFetch('/api/test-push', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ deviceId: CLOUD_DEVICE_ID, subscriptionId: sub, title: chatDisplayName.value || '测试', body: '这是一条测试推送，收到说明后台推送正常 ✓' })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (res.ok && data.ok) alert('已发送。几秒内应该收到系统通知。\n（可以现在切到后台再等一下）');
+                else alert('推送失败：\n' + JSON.stringify(data.detail || data.error || data).slice(0, 400));
+            } catch (e) { alert('连接 Cloudflare 失败：' + (e?.message || e)); }
+        };
+
         let pendingBatchCount = 0;
         let batchReplyTimer = null;
         const queueAutoReply = () => {
+            startReplyPlan(Date.now() + Math.max(500, Number(settings.batchWaitMs) || 2500) + (Number(settings.delayMax) || 3) * 1000 + 4000);
+            if (document.visibilityState === 'hidden') registerReplyPlan();
             pendingBatchCount++;
             if (batchReplyTimer) safeClearTimeout(batchReplyTimer);
             const waitMs = Math.max(500, Number(settings.batchWaitMs) || 2500); // 停止连续发送后等待的静默时间，可在设置里调
@@ -6186,6 +6366,8 @@ createApp({
             if (typingSafetyTimer) safeClearTimeout(typingSafetyTimer);
             typingSafetyTimer = safeSetTimeout(() => { isTyping.value = false; }, 60000);
             const baseDelay = force ? 400 : (Math.random()*(settings.delayMax-settings.delayMin)+settings.delayMin)*1000;
+            startReplyPlan(Date.now() + baseDelay + 3000);
+            if (document.visibilityState === 'hidden') registerReplyPlan();
             safeSetTimeout(()=>{
                 const textPool = [...ungroupedReplies.value, ...replyGroups.value.flatMap(g=>g.replies)];
                 const stickerPool = stickerGroups.value.flatMap(g=>g.stickers);
@@ -6200,13 +6382,16 @@ createApp({
                     replyCount = Math.min(MAX_REPLY_COUNT, base + bonus);
                 }
                 let currentIndex = 0;
+                setReplyPlanCount(replyCount, Date.now() + 1000);
                 const sendNext = () => {
                     if (currentIndex >= replyCount) {
+                        finishReplyPlan();
                         isTyping.value = false;
                         if (typingSafetyTimer) { safeClearTimeout(typingSafetyTimer); typingSafetyTimer = null; }
                         return;
                     }
                     isTyping.value = false;
+                    consumeReplyPlan(Date.now() + 3500); // 页面自己发出了这一条：云端只保底剩下的
                     const useSticker = Math.random() < 0.2 && stickerPool.length > 0;
                     let quoteObj = null;
                     if (currentIndex === 0 && Math.random() < 0.2) {
@@ -6938,13 +7123,13 @@ createApp({
             } catch (e) {}
         };
         window.__sendHeartbeat = sendHeartbeat;
-        document.addEventListener('visibilitychange', () => {
-            sendHeartbeat(document.visibilityState === 'hidden' ? 'hidden' : 'visible');
-        });
+        const aliveState = () => (document.visibilityState === 'hidden' && !window.__keepAlivePlaying) ? 'hidden' : 'visible';
+        document.addEventListener('visibilitychange', () => { sendHeartbeat(aliveState()); });
+        window.addEventListener('keepalive-state', () => { sendHeartbeat(aliveState()); });
         window.addEventListener('pagehide', () => sendHeartbeat('hidden'));
-        safeSetInterval(() => { if (document.visibilityState === 'visible') sendHeartbeat('visible'); }, 5 * 60 * 1000);
+        safeSetInterval(() => { if (aliveState() === 'visible') sendHeartbeat('visible'); }, 5 * 60 * 1000);
         watch(() => [settings.activeMsg, settings.activeInterval, settings.pushNotify],
-              () => sendHeartbeat(document.visibilityState === 'hidden' ? 'hidden' : 'visible'));
+              () => sendHeartbeat(aliveState()));
 
         // 从后台回到前台时立即检查一次，但仍然必须满足绝对时间间隔。
         document.addEventListener('visibilitychange', () => {
@@ -7080,7 +7265,7 @@ createApp({
         watch([() => messages.value.length, modals, companionSessionStarted, companionControlsVisible, companionNoiseMuted, companionTimerRunning, companionShowHistory, companionShowPanel, companionShowCurrentChat], () => nextTick(() => lucide.createIcons()), { deep: true });
 
         return {
-            showSplash, chatList, imgInput, displayMessages, msgOffset, loadOlderMessages, globalImportInput, messages, inputText, isTyping, previewImg,
+            showSplash, chatList, imgInput, testPush, keepAliveActive, displayMessages, msgOffset, loadOlderMessages, globalImportInput, messages, inputText, isTyping, previewImg,
             profiles, settings, modals,
             notifPermStatus, isIOS, isInstalledPWA, initNotification,
             selectiveExportMode, selectiveItems, expandedNotes, doSelectiveExport, doSelectiveImport,
