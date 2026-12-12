@@ -5332,7 +5332,7 @@ createApp({
         if (Date.now() - lastPendingSyncAt < 15000) return; // 15秒内不重复拉取
         lastPendingSyncAt = Date.now();
         try {
-            const res = await cloudFetch('/api/sync-load?deviceId=' + encodeURIComponent(CLOUD_DEVICE_ID), { signal: AbortSignal.timeout(6000) });
+            const res = await cloudFetch('/api/sync-load?pendingOnly=1&deviceId=' + encodeURIComponent(CLOUD_DEVICE_ID), { signal: AbortSignal.timeout(6000) });
             if (!res.ok) return;
             const cloud = await res.json();
             if (cloud && Array.isArray(cloud.pendingMessages) && cloud.pendingMessages.length) {
@@ -6916,6 +6916,36 @@ createApp({
 
         watch(() => [settings.activeMsg, settings.activeInterval], () => restartActiveMsgTimer(false));
 
+        // ===== 心跳：把"我切到后台了 + 主动消息设置"立刻告诉 Cloudflare =====
+        // 页面一进后台就会被冻结，整包云同步来不及发；这个请求很小，用 keepalive 可在切后台瞬间发出，
+        // Worker 才知道什么时候该接手发推送，且拿到的是最新的开关和间隔。
+        const sendHeartbeat = (state) => {
+            try {
+                if (!dataLoaded.value) return;
+                const sub = window.OneSignal?.User?.PushSubscription?.id || cloudSubId.value || '';
+                cloudFetch('/api/heartbeat', {
+                    method: 'POST', keepalive: true,
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        deviceId: CLOUD_DEVICE_ID, subscriptionId: sub, state,
+                        activeMsg: !!settings.activeMsg,
+                        activeInterval: Math.max(1, Number(settings.activeInterval) || 5),
+                        nextFireAt: activeMsgNextFireAt || 0,
+                        pushNotify: settings.pushNotify !== false,
+                        name: chatDisplayName.value || ''
+                    })
+                }).catch(() => {});
+            } catch (e) {}
+        };
+        window.__sendHeartbeat = sendHeartbeat;
+        document.addEventListener('visibilitychange', () => {
+            sendHeartbeat(document.visibilityState === 'hidden' ? 'hidden' : 'visible');
+        });
+        window.addEventListener('pagehide', () => sendHeartbeat('hidden'));
+        safeSetInterval(() => { if (document.visibilityState === 'visible') sendHeartbeat('visible'); }, 5 * 60 * 1000);
+        watch(() => [settings.activeMsg, settings.activeInterval, settings.pushNotify],
+              () => sendHeartbeat(document.visibilityState === 'hidden' ? 'hidden' : 'visible'));
+
         // 从后台回到前台时立即检查一次，但仍然必须满足绝对时间间隔。
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible') checkActiveMsgDue();
@@ -7021,6 +7051,7 @@ createApp({
         dataLoaded.value = true;
         // 不是从通知点进来（通知会带 openChat=1 直接进聊天）时，恢复上次离开的位置
         if (currentScreen.value === 'home') restoreUiState();
+        setTimeout(() => { try { window.__sendHeartbeat?.('visible'); } catch (e) {} }, 3000);
 
         applyFontSettings();
         toggleTheme();
