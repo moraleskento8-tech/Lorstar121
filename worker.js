@@ -5,6 +5,7 @@
 //  3. 定时任务只读取很小的 meta:<设备ID>，不再解析整包聊天备份（带图片的大 JSON 很容易超出 Worker 的 CPU 限制而静默失败）。
 //  4. 离线消息单独存在 pending:<设备ID>，不再和整包备份互相覆盖。
 //  5. 推送加上高优先级和有效期。
+//  6. 回复保底：/api/reply-schedule、/api/reply-cancel —— 你发消息后页面切走，也保证对方的回复有弹窗。
 //
 // 环境变量不变：RELAY_SECRET / ONESIGNAL_APP_ID / ONESIGNAL_REST_API_KEY / SITE_URL，KV 绑定 CHAT_BACKUPS。
 // 重要：Cron 触发器请设为每分钟一次：  * * * * *
@@ -47,6 +48,19 @@ const sendOneSignalPush = async (env, { subscriptionId, title, content, sendAfte
         headers: { 'Content-Type': 'application/json', 'Authorization': `Key ${env.ONESIGNAL_REST_API_KEY}` },
         body: JSON.stringify(payload)
     });
+};
+
+const pushResult = async (env, opts) => {
+    try {
+        const r = await sendOneSignalPush(env, opts);
+        const data = await r.json().catch(() => ({}));
+        const ok = r.ok && !(data && data.errors);
+        if (!ok) console.warn('[push] 未发出', r.status, JSON.stringify(data).slice(0, 300));
+        return { ok, status: r.status, data };
+    } catch (e) {
+        console.warn('[push] 请求失败', e);
+        return { ok: false, status: 0, data: { error: String(e) } };
+    }
 };
 
 // 从整包备份里提炼出定时任务要用的少量信息
@@ -161,6 +175,99 @@ const handlePush = async (request, env) => {
     }
 };
 
+// ── 回复保底：页面切后台时登记“预定回复”，到点页面没发就由这里代发推送 ──
+const schedKey = (deviceId, id) => `sched:${deviceId}:${id}`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const fireScheduledReply = async (env, key) => {
+    const s = await kvGetJson(env, key);
+    if (!s) return false;                    // 已被撤销或已发送
+    await env.CHAT_BACKUPS.delete(key);      // 先“认领”，避免重复发送
+    const lines = (s.lines || []).filter(Boolean).slice(0, 5);
+    if (!s.subscriptionId || !lines.length) return false;
+
+    const base = Date.now();
+    // 所有预定的回复先存进离线消息，用户下次打开时补进聊天记录
+    const pending = (await kvGetJson(env, pendingKey(s.deviceId))) || [];
+    lines.forEach((line, i) => pending.push({
+        id: 'rp_' + s.id + '_' + i, type: 'text', content: line, timestamp: base + i * 1500
+    }));
+    await env.CHAT_BACKUPS.put(pendingKey(s.deviceId), JSON.stringify(pending.slice(-50)));
+
+    // 逐条发推送（每条一个弹窗，间隔约 1.5 秒，模拟连续回复）
+    let any = false;
+    for (let i = 0; i < lines.length; i++) {
+        if (i > 0) await sleep(1500);
+        const res = await pushResult(env, {
+            subscriptionId: s.subscriptionId, title: s.title || '新消息', content: lines[i], siteUrl: env.SITE_URL || ''
+        });
+        if (res.ok) any = true;
+    }
+    return any;
+};
+
+const handleReplySchedule = async (request, env, ctx) => {
+    let b;
+    try { b = await request.json(); } catch (e) { return json({ error: 'invalid json' }, 400); }
+    if (!b.deviceId || !b.id || !b.subscriptionId || !Array.isArray(b.lines) || !b.lines.length) {
+        return json({ error: 'missing fields' }, 400);
+    }
+    const fireAt = Number(b.fireAt) || (Date.now() + 8000);
+    const key = schedKey(b.deviceId, b.id);
+    const record = {
+        deviceId: b.deviceId, id: b.id, subscriptionId: b.subscriptionId,
+        title: String(b.title || '新消息').slice(0, 60),
+        lines: b.lines.slice(0, 3).map((x) => String(x).slice(0, 300)), fireAt
+    };
+    await env.CHAT_BACKUPS.put(key, JSON.stringify(record), { expirationTtl: 3600 });
+    const wait = fireAt - Date.now();
+    if (wait <= 15000) {
+        // 短延迟：响应返回后继续等到点（waitUntil 最多约 30 秒，含逐条发送的间隔），比定时任务精确
+        ctx.waitUntil((async () => {
+            if (wait > 0) await sleep(wait);
+            try { await fireScheduledReply(env, key); } catch (e) { console.warn('[reply] 失败', e); }
+        })());
+    } // 长延迟交给每分钟的定时任务
+    return json({ ok: true, fireAt });
+};
+
+const handleTestPush = async (request, env) => {
+    let b;
+    try { b = await request.json(); } catch (e) { return json({ error: 'invalid json' }, 400); }
+    if (!b.subscriptionId) return json({ error: 'missing subscriptionId' }, 400);
+    if (!env.ONESIGNAL_APP_ID || !env.ONESIGNAL_REST_API_KEY) {
+        return json({ error: 'Worker 缺少 ONESIGNAL_APP_ID / ONESIGNAL_REST_API_KEY 变量' }, 500);
+    }
+    const res = await pushResult(env, {
+        subscriptionId: b.subscriptionId, title: String(b.title || '测试').slice(0, 60),
+        content: String(b.body || '测试推送').slice(0, 200), siteUrl: env.SITE_URL || ''
+    });
+    return json({ ok: res.ok, status: res.status, detail: res.data }, res.ok ? 200 : 502);
+};
+
+const handleReplyCancel = async (request, env) => {
+    let b;
+    try { b = await request.json(); } catch (e) { return json({ error: 'invalid json' }, 400); }
+    if (!b.deviceId || !b.id) return json({ error: 'missing fields' }, 400);
+    await env.CHAT_BACKUPS.delete(schedKey(b.deviceId, b.id));
+    return json({ ok: true });
+};
+
+const runDueReplies = async (env) => {
+    let cursor, fired = 0;
+    do {
+        const page = await env.CHAT_BACKUPS.list({ prefix: 'sched:', cursor });
+        cursor = page.list_complete ? undefined : page.cursor;
+        for (const k of page.keys) {
+            try {
+                const s = await kvGetJson(env, k.name);
+                if (s && s.fireAt <= Date.now() && await fireScheduledReply(env, k.name)) fired++;
+            } catch (e) { console.warn('[reply] 定时补发失败', k.name, e); }
+        }
+    } while (cursor);
+    return fired;
+};
+
 // ── 定时任务（建议每分钟）：给已切到后台/长时间没打开的设备发主动消息 ──
 const VISIBLE_STALE_MS = 10 * 60 * 1000; // 前台心跳每 5 分钟一次，超过 10 分钟没动静视为页面已死
 
@@ -169,6 +276,7 @@ const runProactiveCheck = async (env) => {
         console.warn('[scheduled] 缺少 ONESIGNAL 配置，跳过');
         return { checked: 0, sent: 0 };
     }
+    try { await runDueReplies(env); } catch (e) { console.warn('[scheduled] 补发回复出错', e); }
     const siteUrl = env.SITE_URL || '';
     const graceMs = Math.max(10, Number(env.HIDDEN_GRACE_SECONDS) || 60) * 1000;
     const now = Date.now();
@@ -194,13 +302,13 @@ const runProactiveCheck = async (env) => {
             if (!pool.length) continue;
             const line = pool[Math.floor(Math.random() * pool.length)];
 
-            try {
-                const r = await sendOneSignalPush(env, { subscriptionId: m.subscriptionId, title: m.name || '新消息', content: line, siteUrl });
-                if (!r.ok) { console.warn('[scheduled] OneSignal 返回错误', r.status, await r.text()); continue; }
-            } catch (e) {
-                console.warn('[scheduled] 推送失败', k.name, e);
+            const res = await pushResult(env, { subscriptionId: m.subscriptionId, title: m.name || '新消息', content: line, siteUrl });
+            if (!res.ok) {
+                m.lastError = { at: now, status: res.status, detail: JSON.stringify(res.data).slice(0, 300) };
+                await env.CHAT_BACKUPS.put(k.name, JSON.stringify(m));
                 continue;
             }
+            delete m.lastError;
             sent++;
 
             const deviceId = k.name.slice('meta:'.length);
@@ -231,6 +339,9 @@ export default {
 
         if (url.pathname === '/api/sync-save' && request.method === 'POST') return handleSyncSave(request, env);
         if (url.pathname === '/api/heartbeat' && request.method === 'POST') return handleHeartbeat(request, env);
+        if (url.pathname === '/api/reply-schedule' && request.method === 'POST') return handleReplySchedule(request, env, ctx);
+        if (url.pathname === '/api/test-push' && request.method === 'POST') return handleTestPush(request, env);
+        if (url.pathname === '/api/reply-cancel' && request.method === 'POST') return handleReplyCancel(request, env);
         if (url.pathname === '/api/sync-load' && request.method === 'GET') return handleSyncLoad(url, env);
         if (url.pathname === '/api/push' && request.method === 'POST') return handlePush(request, env);
         if (url.pathname === '/run-now') return json({ ok: true, ...(await runProactiveCheck(env)) });
