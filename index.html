@@ -1652,8 +1652,9 @@
             </div>
 
             <div ref="chatList" class="flex flex-col gap-5">
-                <div v-for="(msg, index) in messages" :key="msg.id" class="group relative" :data-msg-id="msg.id">
-                    <div v-if="shouldShowDate(index)" class="flex justify-center my-4">
+                <div v-if="msgOffset > 0" class="flex justify-center"><button @click="loadOlderMessages" class="text-xs text-muted px-4 py-1.5 rounded-full bg-white/40 active:scale-95 transition">查看更早的 {{ Math.min(msgOffset, 80) }} 条消息</button></div>
+                <div v-for="(msg, i0) in displayMessages" :key="msg.id" class="group relative" :data-msg-id="msg.id">
+                    <div v-if="shouldShowDate(i0 + msgOffset)" class="flex justify-center my-4">
                         <span class="text-[10px] bg-white/70 dark:bg-slate-800/60 px-4 py-1.5 rounded-full text-muted uppercase tracking-tighter backdrop-blur shadow-sm border border-white/60">{{ formatDateSeparator(msg.timestamp) }}</span>
                     </div>
                     
@@ -1674,7 +1675,7 @@
                             <i v-if="isMsgSelected(msg)" data-lucide="check" class="w-3 h-3 text-white"></i>
                         </div>
                         <div v-if="settings.showAvatar" class="shrink-0 mb-1">
-                            <div v-if="shouldShowAvatar(index)" class="w-8 h-8 rounded-2xl overflow-hidden shadow-sm border-2 border-white" :style="{ borderRadius: settings.avatarRadius + '%' }">
+                            <div v-if="shouldShowAvatar(i0 + msgOffset)" class="w-8 h-8 rounded-2xl overflow-hidden shadow-sm border-2 border-white" :style="{ borderRadius: settings.avatarRadius + '%' }">
                                 <img :src="profiles[msg.sender].avatar || ''" class="w-full h-full object-cover" v-if="profiles[msg.sender].avatar">
                                 <div v-else class="w-full h-full bg-accent/20 flex items-center justify-center text-xs font-bold">{{ profiles[msg.sender].name.charAt(0) }}</div>
                             </div>
@@ -1974,6 +1975,7 @@
                                         <span v-if="settings.bgKeepAlive" class="text-[10px] text-emerald-500 flex items-center gap-1 mt-1">
                                             <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>已开启
                                         </span>
+                                        <span class="text-[10px] text-muted block mt-0.5">网页无法真正常驻后台；后台消息由系统推送提醒，铃声为系统通知音</span>
                                     </div>
                                     <input type="checkbox" v-model="settings.bgKeepAlive" class="reply-checkbox">
                                 </div>
@@ -5426,7 +5428,7 @@ createApp({
             } catch (e) {
                 console.warn('[云端同步] 保存失败（不影响本地聊天）', e);
             }
-        }, 4000);
+        }, 15000); // 云端同步 15 秒防抖：整包上传很重，不必每次变化都传
     };
 
     const syncToCloudNow = async () => {
@@ -5533,7 +5535,9 @@ createApp({
         }
         const data = buildSavePayload();
         try {
-            localStorage.setItem(LS_KEY, JSON.stringify(data));
+            const json = JSON.stringify(data);
+            // localStorage 只有约 5MB 且是同步写入，数据大时会卡主线程：超过 1.5MB 只写 IndexedDB
+            if (json.length < 1500000) localStorage.setItem(LS_KEY, json);
         } catch (e) {
             console.warn('localStorage 备份失败', e);
         }
@@ -5557,22 +5561,8 @@ createApp({
             return;
         }
         if (localSaveTimer) safeClearTimeout(localSaveTimer);
-        localSaveTimer = safeSetTimeout(writeLocalSave, 500);
+        localSaveTimer = safeSetTimeout(writeLocalSave, 1200);
     };
-         // 强制显示系统媒体播放控件
-        if ('mediaSession' in navigator) {
-            try {
-                navigator.mediaSession.metadata = new MediaMetadata({
-                    title: '静语·星降',
-                    artist: '后台保持连接中',
-                    artwork: [
-                        { src: location.origin + '/icon-192.png', sizes: '192x192' },
-                         { src: location.origin + '/icon-512.png', sizes: '512x512' }
-                    ]
-                });
-                navigator.mediaSession.playbackState = 'playing';
-            } catch(e) {}
-        }
 
     watch(
         [messages, profiles, settings, ungroupedReplies, replyGroups, stickerGroups, letterHistory, pendingLetter, notes, favorites, periodRecords, emojiPoolText, tarotHistory, companionSessions],
@@ -5652,7 +5642,16 @@ createApp({
         };
 
         const scrollToMsg = (id) => {
-            const el = document.querySelector(`[data-msg-id="${id}"]`);
+            let el = document.querySelector(`[data-msg-id="${id}"]`);
+            if (!el) {
+                // 被引用的消息在更早的、尚未渲染的部分：先展开到它，再跳转
+                const idx = messages.value.findIndex(m => m.id === id);
+                if (idx >= 0) {
+                    msgRenderLimit.value = messages.value.length - idx + 20;
+                    nextTick(() => { lucide.createIcons(); scrollToMsg(id); });
+                }
+                return;
+            }
             if(el) {
                 el.scrollIntoView({ behavior: 'smooth', block: 'center' });
                 el.style.transition = 'background-color 0.6s';
@@ -5749,16 +5748,15 @@ createApp({
                 data: { type: 'chat' }
             };
 
-            const ctrl = navigator.serviceWorker?.controller;
-            if (ctrl) {
-                ctrl.postMessage({ type: 'show-notification', title, ...opts });
-                return;
-            }
-
             const reg = window.__swReg
                 ?? await navigator.serviceWorker?.ready.catch(() => null);
             if (reg) {
                 try { await reg.showNotification(title, opts); return; } catch(e) {}
+            }
+            const ctrl = navigator.serviceWorker?.controller;
+            if (ctrl) {
+                ctrl.postMessage({ type: 'show-notification', title, ...opts });
+                return;
             }
 
             try {
@@ -5778,14 +5776,22 @@ createApp({
                     const gainNode = audioCtx.createGain();
                     gainNode.gain.value = volumeRatio;
                     gainNode.connect(audioCtx.destination);
-                    fetch(url.trim())
+                    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+                    const playDecoded = (decoded) => {
+                        const src = audioCtx.createBufferSource();
+                        src.buffer = decoded;
+                        src.connect(gainNode);
+                        src.start();
+                    };
+                    const cacheKey = url.trim();
+                    window.__soundBufCache = window.__soundBufCache || {};
+                    if (window.__soundBufCache[cacheKey]) { playDecoded(window.__soundBufCache[cacheKey]); return; }
+                    fetch(cacheKey)
                         .then(r => r.arrayBuffer())
                         .then(buf => audioCtx.decodeAudioData(buf))
                         .then(decoded => {
-                            const src = audioCtx.createBufferSource();
-                            src.buffer = decoded;
-                            src.connect(gainNode);
-                            src.start();
+                            window.__soundBufCache[cacheKey] = decoded;
+                            playDecoded(decoded);
                         })
                         .catch(() => {
                             const audio = new Audio(url.trim());
@@ -6076,12 +6082,13 @@ createApp({
         };
 
         messages.value.push(msg);
+        if (sender === 'them') {
+            try { showNotification(chatDisplayName.value, type === 'text' ? txt : '[图片消息]'); } catch (e) {}
+        }
         playSound(sender === 'me' ? 'send' : 'receive');
         saveData(); // 防抖保存：连续发送/连续回复时会合并成一次写入，减少卡顿；关闭/切后台时 flushSave 会强制兜底保存
 
         if (sender === 'them') {
-             const notifyBody = type === 'text' ? txt : '[图片消息]';
-             showNotification(chatDisplayName.value, notifyBody);
              if (currentScreen.value !== 'chat') settings.unreadChatCount = (settings.unreadChatCount || 0) + 1;
     }
 
@@ -6407,11 +6414,11 @@ createApp({
                 el.style.display = prevDisplay || '';
             });
         };
+        let __hiddenAt = 0;
         document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') {
-                forceUIRefresh();
-                if (dataLoaded.value) syncPendingFromCloud();
-            }
+            if (document.visibilityState === 'hidden') { __hiddenAt = Date.now(); return; }
+            if (__hiddenAt && Date.now() - __hiddenAt > 60000) forceUIRefresh();
+            if (dataLoaded.value) syncPendingFromCloud();
         });
         window.addEventListener('pageshow', (e) => {
             if (e.persisted) forceUIRefresh();
@@ -6775,6 +6782,15 @@ createApp({
             const b = new Blob([str]); const a = document.createElement('a');
             a.href=URL.createObjectURL(b); a.download='whisper_starlight_chat.txt'; a.click();
         };
+        const msgRenderLimit = ref(80);
+        const msgOffset = computed(() => Math.max(0, messages.value.length - msgRenderLimit.value));
+        const displayMessages = computed(() => messages.value.slice(msgOffset.value));
+        const loadOlderMessages = () => {
+            const el = document.getElementById('chat-container');
+            const oldH = el ? el.scrollHeight : 0;
+            msgRenderLimit.value += 80;
+            nextTick(() => { if (el) el.scrollTop += el.scrollHeight - oldH; lucide.createIcons(); });
+        };
         const shouldShowDate = i => i===0 || new Date(messages.value[i].timestamp).toDateString() !== new Date(messages.value[i-1].timestamp).toDateString();
         const formatDateSeparator = ts => { const d=new Date(ts); return `${d.getMonth()+1}月${d.getDate()}日`; };
         const formatTime = ts => new Date(ts).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
@@ -7033,7 +7049,7 @@ createApp({
         watch([() => messages.value.length, modals, companionSessionStarted, companionControlsVisible, companionNoiseMuted, companionTimerRunning, companionShowHistory, companionShowPanel, companionShowCurrentChat], () => nextTick(() => lucide.createIcons()), { deep: true });
 
         return {
-            showSplash, chatList, imgInput, globalImportInput, messages, inputText, isTyping, previewImg,
+            showSplash, chatList, imgInput, displayMessages, msgOffset, loadOlderMessages, globalImportInput, messages, inputText, isTyping, previewImg,
             profiles, settings, modals,
             notifPermStatus, isIOS, isInstalledPWA, initNotification,
             selectiveExportMode, selectiveItems, expandedNotes, doSelectiveExport, doSelectiveImport,

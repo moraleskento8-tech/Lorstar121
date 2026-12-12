@@ -76,3 +76,21 @@ self.addEventListener('message', (e) => {
     e.waitUntil(self.registration.showNotification(title || '新消息', opts));
   }
 });
+
+// 4) 点击本地弹出的聊天通知：聚焦已打开的 App 并通知页面切到聊天，不导航、不刷新
+//    （OneSignal 服务器推送的通知仍由 OneSignal 自己的点击处理，这里不碰）
+self.addEventListener('notificationclick', (e) => {
+  const data = e.notification && e.notification.data;
+  if (!data || data.type !== 'chat' || data.__onesignal) return;
+  e.notification.close();
+  e.waitUntil((async () => {
+    const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const c = list.find((w) => w.url.startsWith(self.location.origin));
+    if (c) {
+      c.postMessage({ type: 'navigate-to-chat' });
+      try { await c.focus(); } catch (err) {}
+      return;
+    }
+    await self.clients.openWindow('/?openChat=1');
+  })());
+});
