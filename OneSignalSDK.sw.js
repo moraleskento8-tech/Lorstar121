@@ -1,93 +1,78 @@
-/* Lorstar OneSignal Service Worker
- * Keep this file at the site root as /OneSignalSDK.sw.js
- */
-importScripts('https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.sw.js');
+// 静语·星降 Service Worker（放在网站根目录，替换原来的 OneSignalSDK.sw.js）
+// 1) 第一行必须加载 OneSignal，推送/通知点击由它处理
+importScripts("https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.sw.js");
 
-const SW_VERSION = 'lorstar-v6';
+// 2) 应用外壳缓存：被系统杀掉后重新打开，页面和 CDN 库直接从本地读，秒开
+const CACHE = 'lorstar-shell-v1';
+const SHELL = ['/', '/index.html', '/manifest.json', '/icon-192.png', '/icon-512.png'];
+const CDN_HOSTS = ['unpkg.com', 'cdn.tailwindcss.com', 'cdn.jsdelivr.net',
+                   'fonts.googleapis.com', 'fonts.gstatic.com'];
 
-self.addEventListener('install', event => {
-  event.waitUntil(self.skipWaiting());
-});
-
-self.addEventListener('activate', event => {
-  event.waitUntil(self.clients.claim());
-});
-
-self.addEventListener('fetch', event => {
-  const url = new URL(event.request.url);
-  if (url.origin !== self.location.origin) return;
-  if (url.pathname === '/' || url.pathname.endsWith('.html')) {
-    event.respondWith(fetch(event.request, { cache: 'no-store' }).catch(() => caches.match(event.request)));
-  }
-});
-
-self.addEventListener('message', event => {
-  const data = event.data || {};
-  if (!data.type) return;
-
-  if (data.type === 'ping') {
-    event.waitUntil(
-      self.clients.matchAll({ includeUncontrolled: true, type: 'window' }).then(list => {
-        list.forEach(client => client.postMessage({ type: 'pong', ts: Date.now(), swVersion: SW_VERSION }));
-      })
-    );
-    return;
-  }
-
-  if (data.type === 'page-hidden') {
-    self.__pageHiddenAt = data.ts || Date.now();
-    return;
-  }
-
-  if (data.type === 'show-notification') {
-    event.waitUntil(
-      self.registration.showNotification(data.title || '消息提醒', {
-        body: data.body || '',
-        icon: data.icon || '/icon-192.png',
-        badge: data.badge || '/icon-192.png',
-        tag: data.tag || ('app-message-' + Date.now()),
-        renotify: data.renotify !== false,
-        silent: !!data.silent,
-        data: { ...(data.data || {}), __appCustom: true }
-      })
-    );
-    return;
-  }
-});
-
-// Background Sync 只负责“叫页面检查时间”，绝不直接触发回复。
-// 页面会再次验证 activeMsgNextFireAt，因此不会绕过用户设置的主动间隔。
-self.addEventListener('sync', event => {
-  if (event.tag !== 'keep-alive') return;
-  event.waitUntil(
-    self.clients.matchAll({ includeUncontrolled: true, type: 'window' }).then(list => {
-      list.forEach(client => client.postMessage({ type: 'trigger-reply', source: 'background-sync' }));
-    })
+self.addEventListener('install', (e) => {
+  e.waitUntil(
+    caches.open(CACHE)
+      .then((c) => Promise.all(SHELL.map((u) => c.add(u).catch(() => {}))))
+      .then(() => self.skipWaiting())
   );
 });
 
-// 自己创建的通知：优先聚焦已有 App，不导航到 /?openChat=1，避免整页刷新。
-self.addEventListener('notificationclick', event => {
-  const data = event.notification?.data || {};
-  if (!data.__appCustom) return;
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('lorstar-shell-') && k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
+});
 
-  event.notification.close();
-  event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async list => {
-      const sameOrigin = list.filter(c => {
-        try { return new URL(c.url).origin === self.location.origin; } catch (e) { return false; }
-      });
-      // 优先复用当前已有窗口；不要因为通知点击而重新导航页面。
-      const existing = sameOrigin.find(c => c.focused) || sameOrigin.find(c => 'focus' in c);
-      if (existing) {
-        try { await existing.focus(); } catch (e) {}
-        try { existing.postMessage({ type: 'navigate-to-chat', source: 'notification-click' }); } catch (e) {}
-        return;
+const putCache = async (req, res) => {
+  if (res && (res.ok || res.type === 'opaque')) {
+    const c = await caches.open(CACHE);
+    c.put(req, res.clone()).catch(() => {});
+  }
+  return res;
+};
+
+self.addEventListener('fetch', (e) => {
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+
+  // 页面本身：网络优先（3 秒超时），失败/超时用缓存 —— 更新能及时拿到，断网/慢网也能打开
+  if (req.mode === 'navigate' && url.origin === location.origin) {
+    e.respondWith((async () => {
+      try {
+        const net = await Promise.race([
+          fetch(req),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 3000))
+        ]);
+        putCache('/index.html', net.clone());
+        return net;
+      } catch (err) {
+        return (await caches.match('/index.html')) || (await caches.match('/')) || Response.error();
       }
-      // 只有系统已经把网页进程彻底回收、没有任何窗口时，才新建页面。
-      return self.clients.openWindow ? self.clients.openWindow('/') : undefined;
-    })
-  );
+    })());
+    return;
+  }
+
+  // CDN 库、字体、本站图标：缓存优先，后台静默更新
+  if (CDN_HOSTS.includes(url.hostname) ||
+      (url.origin === location.origin && /\.(png|json|js|css|woff2?)$/.test(url.pathname) && !url.pathname.includes('OneSignal'))) {
+    e.respondWith((async () => {
+      const cached = await caches.match(req);
+      const refresh = fetch(req).then((r) => putCache(req, r)).catch(() => cached);
+      return cached || refresh;
+    })());
+  }
+  // 其它（workers.dev 接口、OneSignal 等）一律不拦截
 });
 
-console.log('[SW] ' + SW_VERSION + ' ready');
+// 3) 与页面的消息通道（保持原有功能）
+self.addEventListener('message', (e) => {
+  const d = e.data || {};
+  if (d.type === 'ping') {
+    e.source && e.source.postMessage({ type: 'pong', ts: Date.now() });
+  } else if (d.type === 'show-notification') {
+    const { title, type, ...opts } = d;
+    e.waitUntil(self.registration.showNotification(title || '新消息', opts));
+  }
+});

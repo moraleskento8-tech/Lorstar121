@@ -5581,11 +5581,53 @@ createApp({
     );
     const flushSave = () => { saveData(true); };
 
-    window.addEventListener('pagehide', flushSave);
-    window.addEventListener('beforeunload', flushSave);
+    // ===== 界面状态快照：被系统回收/杀掉后重新打开，回到离开时的位置 =====
+    const UI_STATE_KEY = 'app_ui_state_v1';
+    const UI_RESTORABLE_MODALS = ['settings','replyManager','letterHistory','notebook','favorites','periodTracker','tarot','wordCloud'];
+    const saveUiState = () => {
+        if (!dataLoaded.value) return;
+        try {
+            const el = document.getElementById('chat-container');
+            const nearBottom = el ? (el.scrollHeight - el.scrollTop - el.clientHeight < 120) : true;
+            localStorage.setItem(UI_STATE_KEY, JSON.stringify({
+                t: Date.now(),
+                screen: currentScreen.value,
+                modal: UI_RESTORABLE_MODALS.find(k => modals[k]) || null,
+                scroll: nearBottom ? -1 : (el ? el.scrollTop : -1),
+                draft: inputText.value || ''
+            }));
+        } catch (e) {}
+    };
+    const restoreUiState = () => {
+        try {
+            const raw = localStorage.getItem(UI_STATE_KEY);
+            if (!raw) return;
+            const st = JSON.parse(raw);
+            // 超过 12 小时就当作新的一次打开，回到首页
+            if (!st || Date.now() - (st.t || 0) > 12 * 3600 * 1000) return;
+            if (st.draft && !inputText.value) inputText.value = st.draft;
+            if (st.screen === 'chat' && currentScreen.value !== 'chat') {
+                currentScreen.value = 'chat';
+                settings.unreadChatCount = 0;
+            }
+            if (st.modal && modals.hasOwnProperty(st.modal)) modals[st.modal] = true;
+            if (st.screen === 'chat' && st.scroll >= 0) {
+                setTimeout(() => {
+                    const el = document.getElementById('chat-container');
+                    if (el) el.scrollTop = st.scroll;
+                }, 450); // 等启动时的 scrollToBottom 跑完再恢复位置
+            }
+        } catch (e) {}
+    };
+    window.__saveUiState = saveUiState;
+
+    window.addEventListener('pagehide', () => { saveUiState(); flushSave(); });
+    window.addEventListener('beforeunload', () => { saveUiState(); flushSave(); });
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') flushSave();
+        if (document.visibilityState === 'hidden') { saveUiState(); flushSave(); }
     });
+    // 手机端 pagehide/hidden 有时来不及触发，所以前台时每 5 秒也存一次
+    safeSetInterval(() => { if (document.visibilityState === 'visible') saveUiState(); }, 5000);
         watch(() => settings.bgKeepAlive, (enabled) => {
             window.__setKeepAlive?.(enabled);
         });
@@ -6961,6 +7003,8 @@ createApp({
         // 到这里，本地存档（IndexedDB/localStorage）和云端拉取都已经尝试过了，
         // 才允许后续的保存/备份逻辑写入，防止用空状态覆盖已有数据。
         dataLoaded.value = true;
+        // 不是从通知点进来（通知会带 openChat=1 直接进聊天）时，恢复上次离开的位置
+        if (currentScreen.value === 'home') restoreUiState();
 
         applyFontSettings();
         toggleTheme();
