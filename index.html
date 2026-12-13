@@ -4007,13 +4007,9 @@ localforage.config({ name: 'JingYuStarV6', storeName: 'fusion_v6' });
 
 createApp({
     setup() {
-        // 最近 30 分钟内用过，或是点通知进来的：直接进入，不再播放开场动画
+        // 只有“点通知进来”才跳过开场动画；正常打开（包括划掉后台再打开）一律播放
         const skipSplash = (() => {
-            try {
-                if (new URLSearchParams(location.search).get('openChat') === '1') return true;
-                const st = JSON.parse(localStorage.getItem('app_ui_state_v1') || 'null');
-                return !!(st && st.t && Date.now() - st.t < 30 * 60 * 1000);
-            } catch (e) { return false; }
+            try { return new URLSearchParams(location.search).get('openChat') === '1'; } catch (e) { return false; }
         })();
         window.__skipSplash = skipSplash;
         const showSplash = ref(!skipSplash);
