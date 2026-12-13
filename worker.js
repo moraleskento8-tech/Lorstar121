@@ -296,7 +296,8 @@ const runProactiveCheck = async (env) => {
             if (m.state === 'hidden' && now - lastSeen < graceMs) continue;           // 刚切后台，给页面一点缓冲
 
             const gapMs = Math.max(1, Number(m.activeInterval) || 5) * 60000;
-            const due = Math.max(m.nextFireAt || 0, (m.lastPushAt || 0) + gapMs);
+            // 页面还活着时会自己准点发，并立刻上报新的 nextFireAt；超过 20 秒没更新才由这里代发
+            const due = Math.max(m.nextFireAt ? m.nextFireAt + 20000 : 0, (m.lastPushAt || 0) + gapMs);
             if (now < due) continue;
 
             const pool = m.pool || [];

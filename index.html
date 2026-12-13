@@ -1668,7 +1668,7 @@
             </div>
 
             <div ref="chatList" class="flex flex-col gap-5">
-                <div v-if="msgOffset > 0" class="flex justify-center"><button @click="loadOlderMessages" class="text-xs text-muted px-4 py-1.5 rounded-full bg-white/40 active:scale-95 transition">查看更早的 {{ Math.min(msgOffset, 80) }} 条消息</button></div>
+                <div v-if="msgOffset > 0" class="flex justify-center"><button @click="loadOlderMessages" class="text-xs text-muted px-4 py-1.5 rounded-full bg-white/40 active:scale-95 transition">更早的消息</button></div>
                 <div v-for="(msg, i0) in displayMessages" :key="msg.id" class="group relative" :data-msg-id="msg.id">
                     <div v-if="shouldShowDate(i0 + msgOffset)" class="flex justify-center my-4">
                         <span class="text-[10px] bg-white/70 dark:bg-slate-800/60 px-4 py-1.5 rounded-full text-muted uppercase tracking-tighter backdrop-blur shadow-sm border border-white/60">{{ formatDateSeparator(msg.timestamp) }}</span>
@@ -1923,7 +1923,7 @@
                                 </div>
                             </div>
                             <div>
-                                <span class="text-xs text-muted block mb-1">聊天备注（留空则聊天里也显示角色名）</span>
+                                <span class="text-xs text-muted block mb-1">聊天备注</span>
                                 <input v-model="profiles.them.remark" placeholder="例如：宝宝、老公" class="w-full bg-white/80 dark:bg-slate-600/60 border border-white/70 rounded-xl p-2.5 text-xs outline-none focus:ring-1 focus:ring-accent shadow-inner">
                             </div>
                         </section>
@@ -1936,7 +1936,7 @@
                             </div>
                             <div class="space-y-2">
                                 <div>
-                                    <span class="text-[10px] text-muted ml-1">字体链接 (Google Fonts URL)</span>
+                                    <span class="text-[10px] text-muted ml-1">字体链接</span>
                                     <input v-model="settings.customFontUrl" placeholder="https://fonts.googleapis.com/..." class="w-full bg-white/80 dark:bg-slate-600/60 border border-white/70 rounded-xl p-2.5 text-xs shadow-inner outline-none mt-1">
                                 </div>
                                 <div>
@@ -1981,7 +1981,6 @@
                                             <span class="w-1.5 h-1.5 rounded-full" :class="notifPermStatus==='granted' ? 'bg-emerald-400' : notifPermStatus==='denied' ? 'bg-red-400' : 'bg-amber-400'"></span>
                                             {{ notifPermStatus==='granted' ? '已授权' : notifPermStatus==='denied' ? '已拒绝' : '未授权' }}
                                         </span>
-                                        <span v-if="isIOS && !isInstalledPWA" class="text-[10px] text-blue-400 block mt-0.5">iOS 需先添加到主屏幕</span>
                                     </div>
                                     <input type="checkbox" v-model="settings.pushNotify" class="reply-checkbox" @change="initNotification">
                                 </div>
@@ -1989,11 +1988,9 @@
                                     <div class="flex-1 pr-2">
                                         <span class="text-sm block text-slate-600 dark:text-slate-300">后台保活</span>
                                         <span v-if="settings.bgKeepAlive && keepAliveActive" class="text-[10px] text-emerald-500 flex items-center gap-1 mt-1">
-                                            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>运行中（循环播放无声音频）
+                                            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>运行中
                                         </span>
-                                        <span v-else-if="settings.bgKeepAlive" class="text-[10px] text-amber-500 block mt-1">已开启，请点一下屏幕任意位置来启动</span>
-                                        <span class="text-[10px] text-muted block mt-0.5">开启后会占用音频通道（可能暂停其它 App 的音乐），通知栏会出现播放控件。后台消息仍由系统推送兜底</span>
-                                        <button @click.prevent="testPush" class="text-[11px] mt-1.5 px-2.5 py-1 rounded-lg bg-white/70 border border-white/80 text-slate-600 active:scale-95 transition">测试后台推送</button>
+                                        <button @click.prevent="testPush" class="text-[11px] mt-1.5 px-2.5 py-1 rounded-lg bg-white/70 border border-white/80 text-slate-600 active:scale-95 transition">测试推送</button>
                                     </div>
                                     <input type="checkbox" v-model="settings.bgKeepAlive" class="reply-checkbox">
                                 </div>
@@ -2063,11 +2060,11 @@
                             </div>
                             <div class="space-y-2">
                                 <div>
-                                    <span class="text-[10px] text-muted ml-1">接收音效链接 (留空用内置)</span>
+                                    <span class="text-[10px] text-muted ml-1">接收音效链接</span>
                                     <input v-model="settings.soundUrl" placeholder="https://example.com/notify.mp3" class="w-full bg-white/80 dark:bg-slate-600/60 border border-white/70 rounded-xl p-2.5 text-xs mt-1 outline-none focus:ring-1 focus:ring-accent shadow-inner">
                                 </div>
                                 <div>
-                                    <span class="text-[10px] text-muted ml-1">发送音效链接 (留空用内置)</span>
+                                    <span class="text-[10px] text-muted ml-1">发送音效链接</span>
                                     <input v-model="settings.sendSoundUrl" placeholder="https://example.com/send.mp3" class="w-full bg-white/80 dark:bg-slate-600/60 border border-white/70 rounded-xl p-2.5 text-xs mt-1 outline-none focus:ring-1 focus:ring-accent shadow-inner">
                                 </div>
                             </div>
@@ -2121,7 +2118,6 @@
                                 <div v-if="settings.homeWallpaper" class="flex items-center gap-3 bg-white/60 p-2 rounded-xl">
                                     <img :src="settings.homeWallpaper" class="w-12 h-9 object-cover rounded-lg border border-white/60 shadow-sm">
                                     <div class="flex-1">
-                                        <p class="text-[10px] text-muted">当前主页面壁纸已设置</p>
                                         <button @click="settings.homeWallpaper = ''; settings.homeWallpaperUrl = ''" class="text-[10px] text-red-400 hover:text-red-500 font-medium mt-0.5">清除壁纸</button>
                                     </div>
                                 </div>
@@ -2142,7 +2138,7 @@
                                     </div>
                                 </div>
                                 <div>
-                                    <span class="text-xs text-muted block mb-1">主页面标题（留空则自动显示"{{ profiles.me.name }} & {{ profiles.them.name }}"）</span>
+                                    <span class="text-xs text-muted block mb-1">主页面标题</span>
                                     <input v-model="settings.coupleName" placeholder="例如：我 & 哥哥" class="w-full bg-white/80 dark:bg-slate-600/60 border border-white/70 rounded-xl p-2.5 text-xs outline-none focus:ring-1 focus:ring-accent shadow-inner">
                                 </div>
                                 <div>
@@ -2693,7 +2689,6 @@
                     <div class="flex items-center justify-between">
                         <div>
                             <h3 class="text-[16px] font-bold text-slate-700 dark:text-white">批量导入语料</h3>
-                            <p class="text-[10.5px] text-muted mt-0.5">每行作为一条独立语料</p>
                         </div>
                         <button @click="modals.batchInput=false" class="w-8 h-8 flex items-center justify-center rounded-full bg-slate-100 dark:bg-slate-700">
                             <i data-lucide="x" style="width:14px;height:14px;" class="text-slate-500"></i>
@@ -3035,15 +3030,15 @@
                                 <input type="number" v-model.number="settings.periodReminderDaysBefore" min="0" max="14" class="w-16 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg p-1.5 text-center text-xs outline-none">
                             </div>
                             <div class="flex justify-between items-center">
-                                <span class="text-xs text-muted">默认周期天数（记录不足两次时使用）</span>
+                                <span class="text-xs text-muted">默认周期天数</span>
                                 <input type="number" v-model.number="settings.periodCycleLength" min="15" max="60" class="w-16 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg p-1.5 text-center text-xs outline-none">
                             </div>
                             <div class="flex justify-between items-center">
-                                <span class="text-xs text-muted">经期天数（只记录单天时按此天数显示为完整周期）</span>
+                                <span class="text-xs text-muted">经期天数</span>
                                 <input type="number" v-model.number="settings.periodDurationDays" min="1" max="14" class="w-16 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg p-1.5 text-center text-xs outline-none">
                             </div>
                             <div class="flex justify-between items-center">
-                                <span class="text-xs text-muted">黄体期天数（用来倒推排卵日，因人而异，医学平均约14天）</span>
+                                <span class="text-xs text-muted">黄体期天数</span>
                                 <input type="number" v-model.number="settings.lutealPhaseLength" min="10" max="18" class="w-16 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg p-1.5 text-center text-xs outline-none">
                             </div>
                         </div>
@@ -3093,7 +3088,6 @@
                             </div>
                             <div class="text-center px-6">
                                 <p class="text-sm font-medium text-slate-600 dark:text-slate-300">静下心来，想一件想问的事</p>
-                                <p class="text-xs text-muted mt-1.5">然后抽一张牌，看看星辰的暗示</p>
                             </div>
                             <div class="w-full space-y-2.5 px-2">
                                 <input v-model="tarotQuestion" maxlength="50" placeholder="想问点什么？（选填）"
@@ -3206,7 +3200,7 @@
                         <div class="w-full max-w-[280px] bg-white/12 backdrop-blur-md rounded-[1.5rem] p-4 space-y-3.5 border border-white/10">
                             <div class="flex bg-white/10 rounded-full p-1">
                                 <button @click="companionMode = 'countdown'" class="flex-1 py-1.5 rounded-full text-xs font-bold transition" :class="companionMode==='countdown' ? 'bg-white text-slate-700' : 'text-white/70'">倒计时</button>
-                                <button @click="companionMode = 'stopwatch'" class="flex-1 py-1.5 rounded-full text-xs font-bold transition" :class="companionMode==='stopwatch' ? 'bg-white text-slate-700' : 'text-white/70'">正计时（自由时间）</button>
+                                <button @click="companionMode = 'stopwatch'" class="flex-1 py-1.5 rounded-full text-xs font-bold transition" :class="companionMode==='stopwatch' ? 'bg-white text-slate-700' : 'text-white/70'">正计时</button>
                             </div>
 
                             <div v-if="companionMode === 'countdown'">
@@ -5432,8 +5426,8 @@ createApp({
     // 冷启动时用一次，App 从后台切回前台时也要再用一次——否则切后台期间
     // 收到的消息只能靠 push 唤醒页面才会出现，页面被系统整体挂起时就会漏掉。
     let lastPendingSyncAt = 0;
-    const syncPendingFromCloud = async () => {
-        if (Date.now() - lastPendingSyncAt < 15000) return; // 15秒内不重复拉取
+    const syncPendingFromCloud = async (force = false) => {
+        if (!force && Date.now() - lastPendingSyncAt < 15000) return; // 15秒内不重复拉取
         lastPendingSyncAt = Date.now();
         try {
             const res = await cloudFetch('/api/sync-load?pendingOnly=1&deviceId=' + encodeURIComponent(CLOUD_DEVICE_ID), { signal: AbortSignal.timeout(6000) });
@@ -5449,6 +5443,17 @@ createApp({
                         status: 'sent', quote: null
                     });
                 }
+                // 云端已经代发了这一轮回复：页面里冻结住的那一轮就不要再接着发了
+                if (cloud.pendingMessages.some(m => String(m.id || '').startsWith('rp_'))) {
+                    try { window.__abortReplyBatch?.(); } catch (e) {}
+                }
+                // 已经收到云端的主动消息：重置本地的主动消息计时，避免回来后立刻又发一条
+                try {
+                    if (settings.activeMsg) {
+                        activeMsgNextFireAt = Date.now() + getActiveIntervalMs();
+                        persistActiveMsgSchedule();
+                    }
+                } catch (e) {}
                 scrollToBottom(true);
             }
         } catch (e) {}
@@ -6338,14 +6343,16 @@ createApp({
         };
         const unregisterReplyPlan = () => {
             const p = replyPlan;
-            if (!p || !p.registered) return;
-            cloudFetch('/api/reply-cancel', {
+            if (!p || !p.registered) return Promise.resolve();
+            const task = cloudFetch('/api/reply-cancel', {
                 method: 'POST', keepalive: true,
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ deviceId: CLOUD_DEVICE_ID, id: p.id })
             }).catch(() => {});
             p.registered = false;
             p.id = newPlanId();
+            window.__planCancelTask = task;
+            return task;
         };
         // 计划内容变了：撤掉云端旧的，若此刻在后台就重新登记
         const refreshReplyPlan = () => {
@@ -6377,6 +6384,7 @@ createApp({
             else unregisterReplyPlan();
         });
         window.addEventListener('pagehide', registerReplyPlan);
+        document.addEventListener('freeze', registerReplyPlan);
 
         // 手动诊断：测试后台推送链路是否通（设置页按钮）
         const testPush = async () => {
@@ -6414,13 +6422,14 @@ createApp({
                     body: JSON.stringify({ deviceId: CLOUD_DEVICE_ID, subscriptionId: sub, title: chatDisplayName.value || '测试', body: '这是一条测试推送，收到说明后台推送正常 ✓' })
                 });
                 const data = await res.json().catch(() => ({}));
-                if (res.ok && data.ok) alert('已发送。几秒内应该收到系统通知。\n（可以现在切到后台再等一下）');
+                if (res.ok && data.ok) alert('已发送');
                 else alert('推送失败：\n' + JSON.stringify(data.detail || data.error || data).slice(0, 400));
             } catch (e) { alert('连接 Cloudflare 失败：' + (e?.message || e)); }
         };
 
         let pendingBatchCount = 0;
         let batchReplyTimer = null;
+        let replyEpoch = 0; // 每中止一次加 1，进行中的那一轮发现不一致就停下
         const queueAutoReply = () => {
             startReplyPlan(Date.now() + Math.max(500, Number(settings.batchWaitMs) || 2500) + (Number(settings.delayMax) || 3) * 1000 + 4000);
             if (document.visibilityState === 'hidden') registerReplyPlan();
@@ -6443,6 +6452,7 @@ createApp({
                 if (retry < 40) safeSetTimeout(() => triggerAutoReply(force, batchSize, retry + 1), 800);
                 return;
             }
+            const myEpoch = replyEpoch;
             isTyping.value = true;
             scrollToBottom(true);
             if (typingSafetyTimer) safeClearTimeout(typingSafetyTimer);
@@ -6451,6 +6461,7 @@ createApp({
             startReplyPlan(Date.now() + baseDelay + 3000);
             if (document.visibilityState === 'hidden') registerReplyPlan();
             safeSetTimeout(()=>{
+                if (myEpoch !== replyEpoch) return;
                 const textPool = [...ungroupedReplies.value, ...replyGroups.value.flatMap(g=>g.replies)];
                 const stickerPool = stickerGroups.value.flatMap(g=>g.stickers);
                 const emojiArray = emojiPoolText.value.split(/[,，]/).map(e=>e.trim()).filter(e=>e);
@@ -6466,6 +6477,7 @@ createApp({
                 let currentIndex = 0;
                 setReplyPlanCount(replyCount, Date.now() + 1000);
                 const sendNext = () => {
+                    if (myEpoch !== replyEpoch) return;
                     if (currentIndex >= replyCount) {
                         finishReplyPlan();
                         isTyping.value = false;
@@ -6526,6 +6538,15 @@ createApp({
                 };
                 sendNext();
             }, baseDelay);
+        };
+
+        window.__abortReplyBatch = () => {
+            replyEpoch++;
+            pendingBatchCount = 0;
+            if (batchReplyTimer) { safeClearTimeout(batchReplyTimer); batchReplyTimer = null; }
+            if (typingSafetyTimer) { safeClearTimeout(typingSafetyTimer); typingSafetyTimer = null; }
+            isTyping.value = false;
+            replyPlan = null;
         };
 
         const scheduleStatusRefresh = () => {
@@ -6685,7 +6706,10 @@ createApp({
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'hidden') { __hiddenAt = Date.now(); return; }
             if (__hiddenAt && Date.now() - __hiddenAt > 60000) forceUIRefresh();
-            if (dataLoaded.value) syncPendingFromCloud();
+            if (dataLoaded.value) {
+                // 先让上面的“撤销云端保底”发出并完成，再拉取离线消息：云端已经代发的就补进来，没发的就由页面继续
+                Promise.resolve().then(() => window.__planCancelTask).catch(() => {}).then(() => syncPendingFromCloud(true));
+            }
         });
         window.addEventListener('pageshow', (e) => {
             if (e.persisted) forceUIRefresh();
@@ -7141,6 +7165,7 @@ createApp({
             // 先推进下一次时间，再发送，防止 Worker、定时器、回到前台同时触发造成重复消息。
             activeMsgNextFireAt = now + intervalMs;
             persistActiveMsgSchedule();
+            try { window.__sendHeartbeat?.(window.__aliveState ? window.__aliveState() : 'visible'); } catch (e) {}
             triggerAutoReply();
             return true;
         };
@@ -7205,9 +7230,10 @@ createApp({
             } catch (e) {}
         };
         window.__sendHeartbeat = sendHeartbeat;
-        const aliveState = () => (document.visibilityState === 'hidden' && !window.__keepAlivePlaying) ? 'hidden' : 'visible';
+        const aliveState = () => document.visibilityState === 'hidden' ? 'hidden' : 'visible';
+        window.__aliveState = aliveState;
         document.addEventListener('visibilitychange', () => { sendHeartbeat(aliveState()); });
-        window.addEventListener('keepalive-state', () => { sendHeartbeat(aliveState()); });
+        document.addEventListener('freeze', () => { sendHeartbeat('hidden'); });
         window.addEventListener('pagehide', () => sendHeartbeat('hidden'));
         safeSetInterval(() => { if (aliveState() === 'visible') sendHeartbeat('visible'); }, 5 * 60 * 1000);
         watch(() => [settings.activeMsg, settings.activeInterval, settings.pushNotify],
