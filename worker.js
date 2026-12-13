@@ -177,6 +177,7 @@ const handlePush = async (request, env) => {
 
 // ── 回复保底：页面切后台时登记“预定回复”，到点页面没发就由这里代发推送 ──
 const schedKey = (deviceId, id) => `sched:${deviceId}:${id}`;
+const cancelKey = (deviceId, id) => `cancel:${deviceId}:${id}`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const fireScheduledReply = async (env, key) => {
@@ -214,6 +215,8 @@ const handleReplySchedule = async (request, env, ctx) => {
     }
     const fireAt = Number(b.fireAt) || (Date.now() + 8000);
     const key = schedKey(b.deviceId, b.id);
+    // 撤销请求比登记请求先到的情况（网络乱序）：撤销时留了一个短暂的标记，这里看到就不再登记
+    if (await env.CHAT_BACKUPS.get(cancelKey(b.deviceId, b.id))) return json({ ok: true, cancelled: true });
     const record = {
         deviceId: b.deviceId, id: b.id, subscriptionId: b.subscriptionId,
         title: String(b.title || '新消息').slice(0, 60),
@@ -221,7 +224,7 @@ const handleReplySchedule = async (request, env, ctx) => {
     };
     await env.CHAT_BACKUPS.put(key, JSON.stringify(record), { expirationTtl: 3600 });
     const wait = fireAt - Date.now();
-    if (wait <= 15000) {
+    if (wait <= 20000) {
         // 短延迟：响应返回后继续等到点（waitUntil 最多约 30 秒，含逐条发送的间隔），比定时任务精确
         ctx.waitUntil((async () => {
             if (wait > 0) await sleep(wait);
@@ -250,7 +253,9 @@ const handleReplyCancel = async (request, env) => {
     let b;
     try { b = await request.json(); } catch (e) { return json({ error: 'invalid json' }, 400); }
     if (!b.deviceId || !b.id) return json({ error: 'missing fields' }, 400);
-    await env.CHAT_BACKUPS.delete(schedKey(b.deviceId, b.id));
+    const key = schedKey(b.deviceId, b.id);
+    if (await env.CHAT_BACKUPS.get(key)) await env.CHAT_BACKUPS.delete(key);
+    else await env.CHAT_BACKUPS.put(cancelKey(b.deviceId, b.id), '1', { expirationTtl: 120 }); // 登记还没到，先留标记
     return json({ ok: true });
 };
 
@@ -326,6 +331,8 @@ const runProactiveCheck = async (env) => {
     return { checked, sent };
 };
 
+const BEACON_PATHS = new Set(['/api/heartbeat', '/api/reply-schedule']);
+
 export default {
     async scheduled(event, env, ctx) {
         ctx.waitUntil(runProactiveCheck(env));
@@ -347,7 +354,12 @@ export default {
                 }
             });
         }
-        if (!checkSecret(request, env)) return json({ error: 'wrong or missing X-Relay-Secret' }, 401);
+        let authed = checkSecret(request, env);
+        // 页面切后台时用 sendBeacon 发送：它不能带自定义请求头，所以这几个接口也认请求内容里的 _secret
+        if (!authed && request.method === 'POST' && BEACON_PATHS.has(url.pathname) && env.RELAY_SECRET) {
+            try { const b = await request.clone().json(); authed = b && b._secret === env.RELAY_SECRET; } catch (e) {}
+        }
+        if (!authed) return json({ error: 'wrong or missing X-Relay-Secret' }, 401);
 
         if (url.pathname === '/api/sync-save' && request.method === 'POST') return handleSyncSave(request, env);
         if (url.pathname === '/api/heartbeat' && request.method === 'POST') return handleHeartbeat(request, env);

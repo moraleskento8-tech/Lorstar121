@@ -5397,6 +5397,18 @@ createApp({
         return fetch(CLOUD_API_BASE + path, { ...options, headers });
     };
 
+    // 切后台/关页面时用 sendBeacon：浏览器保证发出，且不需要预检请求；密码放在内容里（Worker 同时认请求头和内容）
+    const cloudBeacon = (path, obj) => {
+        try {
+            const body = JSON.stringify({ ...obj, _secret: CLOUD_RELAY_SECRET });
+            if (navigator.sendBeacon && navigator.sendBeacon(CLOUD_API_BASE + path, new Blob([body], { type: 'text/plain;charset=UTF-8' }))) {
+                return Promise.resolve(true);
+            }
+        } catch (e) {}
+        return cloudFetch(path, { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) })
+            .then(() => true).catch(() => false);
+    };
+
     let CLOUD_DEVICE_ID = localStorage.getItem('app_fusion_device_id');
     if (!CLOUD_DEVICE_ID) {
         CLOUD_DEVICE_ID = 'dev_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
@@ -6331,15 +6343,11 @@ createApp({
             const sub = planSubId();
             if (!sub) return;
             p.registered = true;
-            cloudFetch('/api/reply-schedule', {
-                method: 'POST', keepalive: true,
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    deviceId: CLOUD_DEVICE_ID, subscriptionId: sub, id: p.id,
-                    title: chatDisplayName.value || '新消息', lines: p.lines.slice(0, 5),
-                    fireAt: Math.max(p.deadline, Date.now()) + 5000 // 留 5 秒给页面自己先发
-                })
-            }).catch(() => { if (replyPlan === p) p.registered = false; });
+            cloudBeacon('/api/reply-schedule', {
+                deviceId: CLOUD_DEVICE_ID, subscriptionId: sub, id: p.id,
+                title: chatDisplayName.value || '新消息', lines: p.lines.slice(0, 5),
+                fireAt: Math.max(p.deadline, Date.now()) + 5000 // 留 5 秒给页面自己先发
+            }).then((okSent) => { if (!okSent && replyPlan === p) p.registered = false; });
         };
         const unregisterReplyPlan = () => {
             const p = replyPlan;
@@ -6422,7 +6430,15 @@ createApp({
                     body: JSON.stringify({ deviceId: CLOUD_DEVICE_ID, subscriptionId: sub, title: chatDisplayName.value || '测试', body: '这是一条测试推送，收到说明后台推送正常 ✓' })
                 });
                 const data = await res.json().catch(() => ({}));
-                if (res.ok && data.ok) alert('已发送');
+                if (res.ok && data.ok) {
+                    // 再走一遍真实的回复保底链路：8 秒后云端应再弹出一条
+                    cloudFetch('/api/reply-schedule', {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ deviceId: CLOUD_DEVICE_ID, subscriptionId: sub, id: 'test_' + Date.now(),
+                            title: chatDisplayName.value || '测试', lines: ['保底测试'], fireAt: Date.now() + 8000 })
+                    }).catch(() => {});
+                    alert('已发送');
+                }
                 else alert('推送失败：\n' + JSON.stringify(data.detail || data.error || data).slice(0, 400));
             } catch (e) { alert('连接 Cloudflare 失败：' + (e?.message || e)); }
         };
@@ -6708,7 +6724,10 @@ createApp({
             if (__hiddenAt && Date.now() - __hiddenAt > 60000) forceUIRefresh();
             if (dataLoaded.value) {
                 // 先让上面的“撤销云端保底”发出并完成，再拉取离线消息：云端已经代发的就补进来，没发的就由页面继续
-                Promise.resolve().then(() => window.__planCancelTask).catch(() => {}).then(() => syncPendingFromCloud(true));
+                const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+                Promise.resolve().then(() => Promise.race([Promise.resolve(window.__planCancelTask).catch(() => {}), wait(2500)]))
+                    .then(() => syncPendingFromCloud(true));
+                setTimeout(() => { if (document.visibilityState === 'visible') syncPendingFromCloud(true); }, 4000);
             }
         });
         window.addEventListener('pageshow', (e) => {
@@ -7215,18 +7234,14 @@ createApp({
             try {
                 if (!dataLoaded.value) return;
                 const sub = window.OneSignal?.User?.PushSubscription?.id || cloudSubId.value || '';
-                cloudFetch('/api/heartbeat', {
-                    method: 'POST', keepalive: true,
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        deviceId: CLOUD_DEVICE_ID, subscriptionId: sub, state,
-                        activeMsg: !!settings.activeMsg,
-                        activeInterval: Math.max(1, Number(settings.activeInterval) || 5),
-                        nextFireAt: activeMsgNextFireAt || 0,
-                        pushNotify: settings.pushNotify !== false,
-                        name: chatDisplayName.value || ''
-                    })
-                }).catch(() => {});
+                cloudBeacon('/api/heartbeat', {
+                    deviceId: CLOUD_DEVICE_ID, subscriptionId: sub, state,
+                    activeMsg: !!settings.activeMsg,
+                    activeInterval: Math.max(1, Number(settings.activeInterval) || 5),
+                    nextFireAt: activeMsgNextFireAt || 0,
+                    pushNotify: settings.pushNotify !== false,
+                    name: chatDisplayName.value || ''
+                });
             } catch (e) {}
         };
         window.__sendHeartbeat = sendHeartbeat;
