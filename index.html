@@ -36,6 +36,16 @@
       window.OneSignalDeferred = window.OneSignalDeferred || [];
       OneSignalDeferred.push(async function(OneSignal) {
        try {
+        // 清理旧版本遗留的其它 Service Worker（例如以前部署留下的 /sw.js）：
+        // 同一个范围只能有一个 Service Worker，旧的不清掉会挡住 OneSignal 的注册
+        try {
+          const regs = await navigator.serviceWorker.getRegistrations();
+          for (const r of regs) {
+            const w = r.active || r.waiting || r.installing;
+            const u = (w && w.scriptURL) || '';
+            if (u && !/OneSignalSDK/i.test(u)) await r.unregister();
+          }
+        } catch (e) {}
         await OneSignal.init({
           appId: "ad0c2800-5d31-4ef7-9219-23e214add771",
           safari_web_id: "web.onesignal.auto.5d035d80-811e-4f05-a17d-f7e13950e2b6",
@@ -6389,7 +6399,12 @@ createApp({
                     '· Service Worker：' + swInfo,
                     '· 从主屏幕打开：' + (isInstalledPWA ? '是' : '否') + (isIOS && !isInstalledPWA ? '（iPhone 必须从主屏幕图标打开）' : '')
                 ];
-                if (window.__oneSignalError) lines.push('提示：初始化错误常见原因是 OneSignal 后台里的 Site URL 和当前网址不一致，或 /OneSignalSDK.sw.js 无法访问。');
+                const wrongSite = /Can only be used on:\s*(\S+)/i.exec(window.__oneSignalError || '');
+                if (wrongSite) {
+                    lines.push('');
+                    lines.push('★ 原因找到了：OneSignal 后台设置的网址是 ' + wrongSite[1] + '，但当前网站是 ' + location.origin + '。');
+                    lines.push('请到 OneSignal 后台 → Settings → Push & In-App → Web 配置，把 Site URL 改成 ' + location.origin + ' 并保存，然后完全关闭 App 重新打开。');
+                } else if (window.__oneSignalError) lines.push('提示：初始化错误常见原因是 OneSignal 后台里的 Site URL 和当前网址不一致，或 /OneSignalSDK.sw.js 无法访问。');
                 alert(lines.join('\n'));
                 return;
             }
