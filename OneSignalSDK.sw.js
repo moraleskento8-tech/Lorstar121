@@ -1,5 +1,23 @@
 // 静语·星降 Service Worker（放在网站根目录，替换原来的 OneSignalSDK.sw.js）
-// 1) 第一行必须加载 OneSignal，推送/通知点击由它处理
+// 0) 通知点击：必须在加载 OneSignal 之前注册，这样先由这里处理，并阻止 OneSignal 自己的处理。
+//    OneSignal 的默认做法可能会导航/重新打开页面（等于刷新，回到开场动画）；这里改成：
+//    App 还开着（哪怕在后台）→ 只聚焦并通知页面切到聊天，不导航不刷新；App 已被系统关掉 → 才重新打开。
+self.addEventListener('notificationclick', (e) => {
+  e.stopImmediatePropagation();
+  e.notification.close();
+  e.waitUntil((async () => {
+    const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const c = list.find((w) => w.url.startsWith(self.location.origin));
+    if (c) {
+      try { c.postMessage({ type: 'navigate-to-chat' }); } catch (err) {}
+      try { await c.focus(); } catch (err) {}
+      return;
+    }
+    await self.clients.openWindow('/?openChat=1');
+  })());
+});
+
+// 1) 加载 OneSignal，处理推送的接收和显示
 importScripts("https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.sw.js");
 
 // 2) 应用外壳缓存：被系统杀掉后重新打开，页面和 CDN 库直接从本地读，秒开
@@ -92,22 +110,4 @@ self.addEventListener('message', (e) => {
     const { title, type, ...opts } = d;
     e.waitUntil(self.registration.showNotification(title || '新消息', opts));
   }
-});
-
-// 4) 点击本地弹出的聊天通知：聚焦已打开的 App 并通知页面切到聊天，不导航、不刷新
-//    （OneSignal 服务器推送的通知仍由 OneSignal 自己的点击处理，这里不碰）
-self.addEventListener('notificationclick', (e) => {
-  const data = e.notification && e.notification.data;
-  if (!data || data.type !== 'chat' || data.__onesignal) return;
-  e.notification.close();
-  e.waitUntil((async () => {
-    const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    const c = list.find((w) => w.url.startsWith(self.location.origin));
-    if (c) {
-      c.postMessage({ type: 'navigate-to-chat' });
-      try { await c.focus(); } catch (err) {}
-      return;
-    }
-    await self.clients.openWindow('/?openChat=1');
-  })());
 });

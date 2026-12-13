@@ -196,14 +196,22 @@ const fireScheduledReply = async (env, key) => {
     await env.CHAT_BACKUPS.put(pendingKey(s.deviceId), JSON.stringify(pending.slice(-50)));
 
     // 逐条发推送（每条一个弹窗，间隔约 1.5 秒，模拟连续回复）
-    let any = false;
+    let any = false, last = null;
     for (let i = 0; i < lines.length; i++) {
         if (i > 0) await sleep(1500);
         const res = await pushResult(env, {
             subscriptionId: s.subscriptionId, title: s.title || '新消息', content: lines[i], siteUrl: env.SITE_URL || ''
         });
+        last = res;
         if (res.ok) any = true;
     }
+    // 留一条最近一次的执行记录，方便在手机上核对（只覆盖同一个键，写入很少）
+    try {
+        await env.CHAT_BACKUPS.put('diag:' + s.deviceId, JSON.stringify({
+            id: s.id, at: Date.now(), ok: any, status: last && last.status,
+            detail: last && !last.ok ? JSON.stringify(last.data).slice(0, 200) : undefined
+        }), { expirationTtl: 86400 });
+    } catch (e) {}
     return any;
 };
 
@@ -213,7 +221,9 @@ const handleReplySchedule = async (request, env, ctx) => {
     if (!b.deviceId || !b.id || !b.subscriptionId || !Array.isArray(b.lines) || !b.lines.length) {
         return json({ error: 'missing fields' }, 400);
     }
-    const fireAt = Number(b.fireAt) || (Date.now() + 8000);
+    // 优先用相对时间 inMs（不受手机时钟快慢影响）；兼容旧的绝对时间 fireAt
+    const fireAt = b.inMs != null ? Date.now() + Math.max(0, Number(b.inMs) || 0)
+                                  : (Number(b.fireAt) || (Date.now() + 8000));
     const key = schedKey(b.deviceId, b.id);
     // 撤销请求比登记请求先到的情况（网络乱序）：撤销时留了一个短暂的标记，这里看到就不再登记
     if (await env.CHAT_BACKUPS.get(cancelKey(b.deviceId, b.id))) return json({ ok: true, cancelled: true });
@@ -247,6 +257,12 @@ const handleTestPush = async (request, env) => {
         content: String(b.body || '测试推送').slice(0, 200), siteUrl: env.SITE_URL || ''
     });
     return json({ ok: res.ok, status: res.status, detail: res.data }, res.ok ? 200 : 502);
+};
+
+const handleDiag = async (url, env) => {
+    const id = url.searchParams.get('deviceId');
+    if (!id) return json({ error: 'missing deviceId' }, 400);
+    return json((await kvGetJson(env, 'diag:' + id)) || {});
 };
 
 const handleReplyCancel = async (request, env) => {
@@ -364,6 +380,7 @@ export default {
         if (url.pathname === '/api/sync-save' && request.method === 'POST') return handleSyncSave(request, env);
         if (url.pathname === '/api/heartbeat' && request.method === 'POST') return handleHeartbeat(request, env);
         if (url.pathname === '/api/reply-schedule' && request.method === 'POST') return handleReplySchedule(request, env, ctx);
+        if (url.pathname === '/api/diag' && request.method === 'GET') return handleDiag(url, env);
         if (url.pathname === '/api/test-push' && request.method === 'POST') return handleTestPush(request, env);
         if (url.pathname === '/api/reply-cancel' && request.method === 'POST') return handleReplyCancel(request, env);
         if (url.pathname === '/api/sync-load' && request.method === 'GET') return handleSyncLoad(url, env);

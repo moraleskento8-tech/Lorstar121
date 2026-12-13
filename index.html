@@ -1463,7 +1463,7 @@
       </div>
     </transition>
 
-    <div v-show="!showSplash" class="w-full md:max-w-md h-full flex flex-col glass-panel md:shadow-2xl transition-all relative overflow-hidden rounded-none md:rounded-[2.5rem]">
+    <div v-show="appReady" class="w-full md:max-w-md h-full flex flex-col glass-panel md:shadow-2xl transition-all relative overflow-hidden rounded-none md:rounded-[2.5rem]">
 
         
         <transition name="fade">
@@ -4007,7 +4007,16 @@ localforage.config({ name: 'JingYuStarV6', storeName: 'fusion_v6' });
 
 createApp({
     setup() {
-        const showSplash = ref(true);
+        // 最近 30 分钟内用过，或是点通知进来的：直接进入，不再播放开场动画
+        const skipSplash = (() => {
+            try {
+                if (new URLSearchParams(location.search).get('openChat') === '1') return true;
+                const st = JSON.parse(localStorage.getItem('app_ui_state_v1') || 'null');
+                return !!(st && st.t && Date.now() - st.t < 30 * 60 * 1000);
+            } catch (e) { return false; }
+        })();
+        window.__skipSplash = skipSplash;
+        const showSplash = ref(!skipSplash);
         const dataLoaded = ref(false); // 本地存档加载完成前禁止保存，避免空数据覆盖备份
         const chatList = ref(null);
         const imgInput = ref(null);
@@ -5043,6 +5052,8 @@ createApp({
             notebook: false, batchInput: false, selectiveExport: false, favorites: false, periodTracker: false,
             tarot: false, wordCloud: false, companion: false
         });
+        // 跳过开场动画时，等本地数据读完再显示，避免先闪一下默认界面
+        const appReady = computed(() => !showSplash.value && (dataLoaded.value || !skipSplash));
         const keepAliveActive = ref(!!window.__keepAlivePlaying);
         window.addEventListener('keepalive-state', (e) => { keepAliveActive.value = !!e.detail; });
         const showLetterCompose = ref(false); // 信笺面板里"写信"展开区是否打开
@@ -6346,7 +6357,7 @@ createApp({
             cloudBeacon('/api/reply-schedule', {
                 deviceId: CLOUD_DEVICE_ID, subscriptionId: sub, id: p.id,
                 title: chatDisplayName.value || '新消息', lines: p.lines.slice(0, 5),
-                fireAt: Math.max(p.deadline, Date.now()) + 5000 // 留 5 秒给页面自己先发
+                inMs: Math.max(p.deadline - Date.now(), 0) + 5000 // 相对时间；留 5 秒给页面自己先发
             }).then((okSent) => { if (!okSent && replyPlan === p) p.registered = false; });
         };
         const unregisterReplyPlan = () => {
@@ -6431,13 +6442,23 @@ createApp({
                 });
                 const data = await res.json().catch(() => ({}));
                 if (res.ok && data.ok) {
-                    // 再走一遍真实的回复保底链路：8 秒后云端应再弹出一条
-                    cloudFetch('/api/reply-schedule', {
-                        method: 'POST', headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ deviceId: CLOUD_DEVICE_ID, subscriptionId: sub, id: 'test_' + Date.now(),
-                            title: chatDisplayName.value || '测试', lines: ['保底测试'], fireAt: Date.now() + 8000 })
-                    }).catch(() => {});
+                    // 再走一遍真实的回复保底链路：8 秒后云端应再弹出一条，并在 14 秒后核对云端执行结果
+                    const testId = 'test_' + Date.now();
+                    try {
+                        const r2 = await cloudFetch('/api/reply-schedule', {
+                            method: 'POST', headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ deviceId: CLOUD_DEVICE_ID, subscriptionId: sub, id: testId,
+                                title: chatDisplayName.value || '测试', lines: ['保底测试'], inMs: 8000 })
+                        });
+                        if (!r2.ok) { alert('保底登记失败：' + (await r2.text()).slice(0, 200)); return; }
+                    } catch (e) { alert('保底登记失败：' + (e?.message || e)); return; }
                     alert('已发送');
+                    setTimeout(async () => {
+                        try {
+                            const d = await (await cloudFetch('/api/diag?deviceId=' + encodeURIComponent(CLOUD_DEVICE_ID))).json();
+                            if (!(d && d.id === testId && d.ok)) alert('保底推送没有发出：' + JSON.stringify(d || {}).slice(0, 300));
+                        } catch (e) { alert('核对失败：' + (e?.message || e)); }
+                    }, 14000);
                 }
                 else alert('推送失败：\n' + JSON.stringify(data.detail || data.error || data).slice(0, 400));
             } catch (e) { alert('连接 Cloudflare 失败：' + (e?.message || e)); }
@@ -7383,12 +7404,12 @@ createApp({
                 initNotification();
                 scheduleRandomPoke();
             });
-        }, 5500);
+        }, skipSplash ? 0 : 5500);
     });
         watch([() => messages.value.length, modals, companionSessionStarted, companionControlsVisible, companionNoiseMuted, companionTimerRunning, companionShowHistory, companionShowPanel, companionShowCurrentChat], () => nextTick(() => lucide.createIcons()), { deep: true });
 
         return {
-            showSplash, chatList, imgInput, testPush, keepAliveActive, displayMessages, msgOffset, loadOlderMessages, globalImportInput, messages, inputText, isTyping, previewImg,
+            showSplash, appReady, chatList, imgInput, testPush, keepAliveActive, displayMessages, msgOffset, loadOlderMessages, globalImportInput, messages, inputText, isTyping, previewImg,
             profiles, settings, modals,
             notifPermStatus, isIOS, isInstalledPWA, initNotification,
             selectiveExportMode, selectiveItems, expandedNotes, doSelectiveExport, doSelectiveImport,
