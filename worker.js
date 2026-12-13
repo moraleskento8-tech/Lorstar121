@@ -236,7 +236,8 @@ const handleTestPush = async (request, env) => {
     try { b = await request.json(); } catch (e) { return json({ error: 'invalid json' }, 400); }
     if (!b.subscriptionId) return json({ error: 'missing subscriptionId' }, 400);
     if (!env.ONESIGNAL_APP_ID || !env.ONESIGNAL_REST_API_KEY) {
-        return json({ error: 'Worker 缺少 ONESIGNAL_APP_ID / ONESIGNAL_REST_API_KEY 变量' }, 500);
+        const missing = ['ONESIGNAL_APP_ID', 'ONESIGNAL_REST_API_KEY'].filter((k) => !env[k]);
+        return json({ error: 'Worker 缺少变量：' + missing.join('、') + '（变量名必须完全一致，区分大小写）' }, 500);
     }
     const res = await pushResult(env, {
         subscriptionId: b.subscriptionId, title: String(b.title || '测试').slice(0, 60),
@@ -333,7 +334,17 @@ export default {
         const url = new URL(request.url);
         if (request.method === 'OPTIONS') return new Response(null, { headers: CORS_HEADERS });
         if (url.pathname === '/' || url.pathname === '/ping') {
-            return json({ ok: true, message: 'lorstar0121 relay worker is running', version: 2 });
+            // 只显示“有没有配置”，不会泄露任何值，方便检查变量是否真的生效
+            return json({
+                ok: true, message: 'lorstar0121 relay worker is running', version: 2,
+                config: {
+                    ONESIGNAL_APP_ID: !!env.ONESIGNAL_APP_ID,
+                    ONESIGNAL_REST_API_KEY: !!env.ONESIGNAL_REST_API_KEY,
+                    RELAY_SECRET: !!env.RELAY_SECRET,
+                    CHAT_BACKUPS_KV: !!env.CHAT_BACKUPS,
+                    SITE_URL: env.SITE_URL || null
+                }
+            });
         }
         if (!checkSecret(request, env)) return json({ error: 'wrong or missing X-Relay-Secret' }, 401);
 
