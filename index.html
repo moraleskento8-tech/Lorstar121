@@ -1987,8 +1987,11 @@
                                 <div class="flex justify-between items-center py-2.5 px-3 rounded-xl hover:bg-white/50 transition">
                                     <div class="flex-1 pr-2">
                                         <span class="text-sm block text-slate-600 dark:text-slate-300">后台保活</span>
-                                        <span v-if="settings.bgKeepAlive && keepAliveActive" class="text-[10px] text-emerald-500 flex items-center gap-1 mt-1">
-                                            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>运行中
+                                        <span v-if="settings.bgKeepAlive" class="text-[10px] flex items-center gap-1 mt-1"
+                                              :class="keepAliveActive ? 'text-emerald-500' : 'text-amber-500'">
+                                            <span class="w-1.5 h-1.5 rounded-full animate-pulse"
+                                                  :class="keepAliveActive ? 'bg-emerald-400' : 'bg-amber-400'"></span>
+                                            {{ keepAliveActive ? '静音音频运行中' : '等待启动：请点按页面一次' }}
                                         </span>
                                         <button @click.prevent="testPush" class="text-[11px] mt-1.5 px-2.5 py-1 rounded-lg bg-white/70 border border-white/80 text-slate-600 active:scale-95 transition">测试推送</button>
                                     </div>
@@ -3764,7 +3767,8 @@ document.addEventListener('visibilitychange', () => {
     const ctrl = navigator.serviceWorker?.controller;
     if (document.visibilityState === 'hidden') {
         ctrl?.postMessage({ type: 'page-hidden', ts: Date.now() });
-        window.__swStopPing?.();
+        // 不在 hidden 时主动停止心跳；若系统冻结页面，心跳仍会被系统暂停，
+        // 但切后台本身不再人为清除它，回前台后可继续。
     } else {
         if (__keepAliveEnabled) window.__swStartPing?.();
         try { window.__resumeCompanionAudio?.(); } catch (e) {}
@@ -3823,15 +3827,28 @@ window.addEventListener('pageshow', () => {
         audioEl.loop = true;
         audioEl.preload = 'auto';
         audioEl.setAttribute('playsinline', '');
-        audioEl.addEventListener('playing', () => { report(true); setMediaSession(); });
-        audioEl.addEventListener('pause', () => {
-            report(false);
-            // 被系统/电话/别的 App 抢走播放：想保活的话稍后自动重试
-            if (wantPlay && !retryId) retryId = setInterval(() => {
-                if (!wantPlay) { clearInterval(retryId); retryId = null; return; }
-                if (audioEl.paused) start(); else { clearInterval(retryId); retryId = null; }
-            }, 10000);
+        audioEl.addEventListener('playing', () => {
+            report(true);
+            setMediaSession();
+            if (retryId) { clearInterval(retryId); retryId = null; }
         });
+        const scheduleRetry = () => {
+            report(false);
+            // 系统/电话/其它媒体可能短暂中断播放；单一重试任务，避免重复创建定时器。
+            if (wantPlay && !retryId) retryId = setInterval(() => {
+                if (!wantPlay) {
+                    clearInterval(retryId); retryId = null;
+                    return;
+                }
+                if (audioEl && audioEl.paused) start();
+                else {
+                    clearInterval(retryId); retryId = null;
+                }
+            }, 8000);
+        };
+        audioEl.addEventListener('pause', scheduleRetry);
+        audioEl.addEventListener('ended', scheduleRetry);
+        audioEl.addEventListener('error', scheduleRetry);
         return audioEl;
     };
 
@@ -3872,9 +3889,13 @@ window.addEventListener('pageshow', () => {
     };
     window.__setKeepAlive = setKeepAlive;
 
-    document.addEventListener('visibilitychange', () => {
+    const retryOnReturn = () => {
         if (wantPlay && audioEl && audioEl.paused) start();
-    });
+    };
+    document.addEventListener('visibilitychange', retryOnReturn);
+    window.addEventListener('pageshow', retryOnReturn);
+    window.addEventListener('focus', retryOnReturn);
+    window.addEventListener('online', retryOnReturn);
     // 等整段脚本（含计时器等）初始化完再启动
     setTimeout(() => setKeepAlive(__keepAliveEnabled), 0);
 })();
