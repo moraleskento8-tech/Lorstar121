@@ -24,6 +24,17 @@ const checkSecret = (request, env) => {
     return request.headers.get('X-Relay-Secret') === env.RELAY_SECRET;
 };
 
+// KV 免费版每天只有 1000 次写入。下面这些“很短命”的状态（几秒内要发的代发、撤销标记）放在内存里，
+// 不占 KV 写入额度；只有跨实例/长延迟的情况才落到 KV。
+const memSched = new Map();   // sched key -> { cancelled }
+const memCancel = new Map();  // sched key -> 撤销时间（用于撤销比登记先到的情况）
+const markMemCancel = (key) => {
+    const now = Date.now();
+    for (const [k, t] of memCancel) if (now - t > 120000) memCancel.delete(k);
+    memCancel.set(key, now);
+};
+const kvGetSafe = async (env, key) => { try { return await env.CHAT_BACKUPS.get(key); } catch (e) { return null; } };
+
 const metaKey = (id) => 'meta:' + id;
 const pendingKey = (id) => 'pending:' + id;
 const kvGetJson = async (env, key) => {
@@ -115,9 +126,13 @@ const handleHeartbeat = async (request, env) => {
     if (!b.deviceId) return json({ error: 'missing deviceId' }, 400);
     try {
         const now = Date.now();
+        const state = b.state === 'hidden' ? 'hidden' : 'visible';
+        const old = (await kvGetJson(env, metaKey(b.deviceId))) || {};
+        // lastSeenAt 每次都会变，会白白消耗写入额度：只在状态变化，或距上次记录超过 10 分钟时才更新
+        const touch = old.state !== state || now - (old.lastSeenAt || 0) > 10 * 60 * 1000;
         await saveMeta(env, b.deviceId, {
-            state: b.state === 'hidden' ? 'hidden' : 'visible',
-            lastSeenAt: now,
+            state,
+            ...(touch ? { lastSeenAt: now } : {}),
             subscriptionId: b.subscriptionId || '',
             activeMsg: !!b.activeMsg,
             activeInterval: Math.max(1, Number(b.activeInterval) || 5),
@@ -180,22 +195,10 @@ const schedKey = (deviceId, id) => `sched:${deviceId}:${id}`;
 const cancelKey = (deviceId, id) => `cancel:${deviceId}:${id}`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const fireScheduledReply = async (env, key) => {
-    const s = await kvGetJson(env, key);
-    if (!s) return false;                    // 已被撤销或已发送
-    await env.CHAT_BACKUPS.delete(key);      // 先“认领”，避免重复发送
+// 实际发送：先推送（最重要），再尽力把内容存给下次打开 App 时补进聊天记录
+const deliverReply = async (env, s) => {
     const lines = (s.lines || []).filter(Boolean).slice(0, 5);
     if (!s.subscriptionId || !lines.length) return false;
-
-    const base = Date.now();
-    // 所有预定的回复先存进离线消息，用户下次打开时补进聊天记录
-    const pending = (await kvGetJson(env, pendingKey(s.deviceId))) || [];
-    lines.forEach((line, i) => pending.push({
-        id: 'rp_' + s.id + '_' + i, type: 'text', content: line, timestamp: base + i * 1500
-    }));
-    await env.CHAT_BACKUPS.put(pendingKey(s.deviceId), JSON.stringify(pending.slice(-50)));
-
-    // 逐条发推送（每条一个弹窗，间隔约 1.5 秒，模拟连续回复）
     let any = false, last = null;
     for (let i = 0; i < lines.length; i++) {
         if (i > 0) await sleep(1500);
@@ -205,14 +208,32 @@ const fireScheduledReply = async (env, key) => {
         last = res;
         if (res.ok) any = true;
     }
-    // 留一条最近一次的执行记录，方便在手机上核对（只覆盖同一个键，写入很少）
-    try {
-        await env.CHAT_BACKUPS.put('diag:' + s.deviceId, JSON.stringify({
-            id: s.id, at: Date.now(), ok: any, status: last && last.status,
-            detail: last && !last.ok ? JSON.stringify(last.data).slice(0, 200) : undefined
-        }), { expirationTtl: 86400 });
-    } catch (e) {}
+    try { // 以下全是“尽力而为”：KV 额度用完时也不能影响上面的弹窗
+        const base = Date.now();
+        const pending = (await kvGetJson(env, pendingKey(s.deviceId))) || [];
+        lines.forEach((line, i) => pending.push({
+            id: 'rp_' + s.id + '_' + i, type: 'text', content: line, timestamp: base + i * 1500
+        }));
+        await env.CHAT_BACKUPS.put(pendingKey(s.deviceId), JSON.stringify(pending.slice(-50)));
+    } catch (e) { console.warn('[reply] 保存离线消息失败（可能是 KV 写入额度用完）', e); }
+    // 只有测试或失败时才写诊断记录，省写入额度
+    if (!any || String(s.id).startsWith('test_')) {
+        try {
+            await env.CHAT_BACKUPS.put('diag:' + s.deviceId, JSON.stringify({
+                id: s.id, at: Date.now(), ok: any, status: last && last.status,
+                detail: last && !last.ok ? JSON.stringify(last.data).slice(0, 200) : undefined
+            }), { expirationTtl: 86400 });
+        } catch (e) {}
+    }
     return any;
+};
+
+// 长延迟（交给定时任务）才会走到这里：从 KV 取出记录并“认领”
+const fireScheduledReply = async (env, key) => {
+    const s = await kvGetJson(env, key);
+    if (!s) return false;                    // 已被撤销或已发送
+    await env.CHAT_BACKUPS.delete(key);
+    return deliverReply(env, s);
 };
 
 const handleReplySchedule = async (request, env, ctx) => {
@@ -225,23 +246,51 @@ const handleReplySchedule = async (request, env, ctx) => {
     const fireAt = b.inMs != null ? Date.now() + Math.max(0, Number(b.inMs) || 0)
                                   : (Number(b.fireAt) || (Date.now() + 8000));
     const key = schedKey(b.deviceId, b.id);
-    // 撤销请求比登记请求先到的情况（网络乱序）：撤销时留了一个短暂的标记，这里看到就不再登记
-    if (await env.CHAT_BACKUPS.get(cancelKey(b.deviceId, b.id))) return json({ ok: true, cancelled: true });
+    // 撤销请求比登记请求先到的情况（网络乱序）：不再登记
+    if (memCancel.has(key) || await kvGetSafe(env, cancelKey(b.deviceId, b.id))) return json({ ok: true, cancelled: true });
     const record = {
         deviceId: b.deviceId, id: b.id, subscriptionId: b.subscriptionId,
         title: String(b.title || '新消息').slice(0, 60),
         lines: b.lines.slice(0, 3).map((x) => String(x).slice(0, 300)), fireAt
     };
-    await env.CHAT_BACKUPS.put(key, JSON.stringify(record), { expirationTtl: 3600 });
     const wait = fireAt - Date.now();
     if (wait <= 20000) {
-        // 短延迟：响应返回后继续等到点（waitUntil 最多约 30 秒，含逐条发送的间隔），比定时任务精确
+        // 短延迟：响应返回后继续等到点（waitUntil 最多约 30 秒，含逐条发送的间隔）。全程不写 KV。
+        const token = { cancelled: false };
+        memSched.set(key, token);
         ctx.waitUntil((async () => {
-            if (wait > 0) await sleep(wait);
-            try { await fireScheduledReply(env, key); } catch (e) { console.warn('[reply] 失败', e); }
+            try {
+                if (wait > 0) await sleep(wait);
+                if (token.cancelled) return;
+                if (await kvGetSafe(env, cancelKey(b.deviceId, b.id))) return; // 别的实例收到的撤销
+                await deliverReply(env, record);
+            } catch (e) { console.warn('[reply] 失败', e); }
+            finally { memSched.delete(key); }
         })());
-    } // 长延迟交给每分钟的定时任务
-    return json({ ok: true, fireAt });
+        return json({ ok: true, fireAt, mode: 'fast' });
+    }
+    // 长延迟：存进 KV，交给每分钟的定时任务
+    await env.CHAT_BACKUPS.put(key, JSON.stringify(record), { expirationTtl: 3600 });
+    return json({ ok: true, fireAt, mode: 'cron' });
+};
+
+const handleDiag = async (url, env) => {
+    const id = url.searchParams.get('deviceId');
+    if (!id) return json({ error: 'missing deviceId' }, 400);
+    return json((await kvGetJson(env, 'diag:' + id)) || {});
+};
+
+const handleReplyCancel = async (request, env) => {
+    let b;
+    try { b = await request.json(); } catch (e) { return json({ error: 'invalid json' }, 400); }
+    if (!b.deviceId || !b.id) return json({ error: 'missing fields' }, 400);
+    const key = schedKey(b.deviceId, b.id);
+    const tok = memSched.get(key);
+    if (tok) { tok.cancelled = true; return json({ ok: true }); }          // 同一实例里：直接标记，不写 KV
+    markMemCancel(key);                                                      // 乱序：登记还没到
+    if (await kvGetSafe(env, key)) { try { await env.CHAT_BACKUPS.delete(key); } catch (e) {} }
+    else { try { await env.CHAT_BACKUPS.put(cancelKey(b.deviceId, b.id), '1', { expirationTtl: 120 }); } catch (e) {} } // 可能在别的实例里等着
+    return json({ ok: true });
 };
 
 const handleTestPush = async (request, env) => {
@@ -259,21 +308,7 @@ const handleTestPush = async (request, env) => {
     return json({ ok: res.ok, status: res.status, detail: res.data }, res.ok ? 200 : 502);
 };
 
-const handleDiag = async (url, env) => {
-    const id = url.searchParams.get('deviceId');
-    if (!id) return json({ error: 'missing deviceId' }, 400);
-    return json((await kvGetJson(env, 'diag:' + id)) || {});
-};
 
-const handleReplyCancel = async (request, env) => {
-    let b;
-    try { b = await request.json(); } catch (e) { return json({ error: 'invalid json' }, 400); }
-    if (!b.deviceId || !b.id) return json({ error: 'missing fields' }, 400);
-    const key = schedKey(b.deviceId, b.id);
-    if (await env.CHAT_BACKUPS.get(key)) await env.CHAT_BACKUPS.delete(key);
-    else await env.CHAT_BACKUPS.put(cancelKey(b.deviceId, b.id), '1', { expirationTtl: 120 }); // 登记还没到，先留标记
-    return json({ ok: true });
-};
 
 const runDueReplies = async (env) => {
     let cursor, fired = 0;
@@ -291,7 +326,7 @@ const runDueReplies = async (env) => {
 };
 
 // ── 定时任务（建议每分钟）：给已切到后台/长时间没打开的设备发主动消息 ──
-const VISIBLE_STALE_MS = 10 * 60 * 1000; // 前台心跳每 5 分钟一次，超过 10 分钟没动静视为页面已死
+const VISIBLE_STALE_MS = 40 * 60 * 1000; // 前台心跳每 15 分钟一次，超过 40 分钟没动静视为页面已死
 
 const runProactiveCheck = async (env) => {
     if (!env.ONESIGNAL_APP_ID || !env.ONESIGNAL_REST_API_KEY) {
@@ -355,6 +390,17 @@ export default {
     },
 
     async fetch(request, env, ctx) {
+        try { return await handleRequest(request, env, ctx); }
+        catch (e) {
+            const msg = String((e && e.message) || e);
+            const hint = /limit|quota|429/i.test(msg) ? '（Cloudflare KV 今日写入额度可能已用完，次日 UTC 0 点恢复）' : '';
+            return json({ error: msg + hint }, 500);
+        }
+    }
+};
+
+async function handleRequest(request, env, ctx) {
+    {
         const url = new URL(request.url);
         if (request.method === 'OPTIONS') return new Response(null, { headers: CORS_HEADERS });
         if (url.pathname === '/' || url.pathname === '/ping') {

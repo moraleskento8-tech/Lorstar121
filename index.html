@@ -6452,7 +6452,8 @@ createApp({
                     setTimeout(async () => {
                         try {
                             const d = await (await cloudFetch('/api/diag?deviceId=' + encodeURIComponent(CLOUD_DEVICE_ID))).json();
-                            if (!(d && d.id === testId && d.ok)) alert('保底推送没有发出：' + JSON.stringify(d || {}).slice(0, 300));
+                            if (d && d.id === testId && !d.ok) alert('保底推送没有发出：' + JSON.stringify(d).slice(0, 300));
+                            else if (!d || d.id !== testId) alert('没有查到云端的执行记录。如果没收到第二条通知，可能是云端写入额度用完了。');
                         } catch (e) { alert('核对失败：' + (e?.message || e)); }
                     }, 14000);
                 }
@@ -7267,7 +7268,7 @@ createApp({
         document.addEventListener('visibilitychange', () => { sendHeartbeat(aliveState()); });
         document.addEventListener('freeze', () => { sendHeartbeat('hidden'); });
         window.addEventListener('pagehide', () => sendHeartbeat('hidden'));
-        safeSetInterval(() => { if (aliveState() === 'visible') sendHeartbeat('visible'); }, 5 * 60 * 1000);
+        safeSetInterval(() => { if (aliveState() === 'visible') sendHeartbeat('visible'); }, 15 * 60 * 1000);
         watch(() => [settings.activeMsg, settings.activeInterval, settings.pushNotify],
               () => sendHeartbeat(aliveState()));
 
