@@ -49,16 +49,22 @@ self.addEventListener('fetch', (e) => {
   // 页面本身：网络优先（3 秒超时），失败/超时用缓存 —— 更新能及时拿到，断网/慢网也能打开
   if (req.mode === 'navigate' && url.origin === location.origin) {
     e.respondWith((async () => {
+      const netPromise = fetch(req).then(async (net) => {
+        if (net.ok) await putCache('/index.html', net.clone());
+        return net;
+      });
+      // 事件开始时就登记：即使页面已先用缓存打开，网络响应晚到后仍能完成缓存更新
+      e.waitUntil(netPromise.catch(() => {}));
       try {
-        const net = await Promise.race([
-          fetch(req),
+        return await Promise.race([
+          netPromise,
           new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 3000))
         ]);
-        if (net.ok) e.waitUntil(putCache('/index.html', net.clone()));
-        return net;
       } catch (err) {
+        // 网络慢或断网：有缓存就先用缓存；没有缓存（首次安装/缓存被清）就继续等网络，绝不直接报错
         const cached = await caches.match('/index.html');
-        return cached ? await cleanResponse(cached) : Response.error();
+        if (cached) { netPromise.catch(() => {}); return await cleanResponse(cached); }
+        return netPromise.catch(() => Response.error());
       }
     })());
     return;
@@ -69,7 +75,8 @@ self.addEventListener('fetch', (e) => {
       (url.origin === location.origin && /\.(png|json|js|css|woff2?)$/.test(url.pathname) && !url.pathname.includes('OneSignal'))) {
     e.respondWith((async () => {
       const cached = await caches.match(req);
-      const refresh = fetch(req).then((r) => { e.waitUntil(putCache(req, r.clone())); return r; }).catch(() => cached);
+      const refresh = fetch(req).then(async (r) => { await putCache(req, r.clone()); return r; }).catch(() => cached);
+      e.waitUntil(refresh);
       return cached || refresh;
     })());
   }

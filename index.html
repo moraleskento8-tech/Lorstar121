@@ -35,6 +35,7 @@
     <script>
       window.OneSignalDeferred = window.OneSignalDeferred || [];
       OneSignalDeferred.push(async function(OneSignal) {
+       try {
         await OneSignal.init({
           appId: "ad0c2800-5d31-4ef7-9219-23e214add771",
           safari_web_id: "web.onesignal.auto.5d035d80-811e-4f05-a17d-f7e13950e2b6",
@@ -52,6 +53,11 @@
         } catch (e) {}
         window.__oneSignalReady = true;
         window.dispatchEvent(new Event('onesignal-ready'));
+       } catch (err) {
+        // 初始化失败（网址和 OneSignal 后台不一致、Service Worker 注册失败等）：记下原因，设置页“测试后台推送”会显示
+        window.__oneSignalError = String((err && err.message) || err);
+        window.dispatchEvent(new Event('onesignal-error'));
+       }
       });
     </script>
     <script>
@@ -5753,6 +5759,37 @@ createApp({
         const isInstalledPWA = window.matchMedia('(display-mode: standalone)').matches
             || window.navigator.standalone === true;
 
+        // 订阅 ID 在授权后是异步生成的，刚授权那一刻读到的常常是空的：监听变化 + 轮询，最多等 12 秒
+        const readSubId = () => window.OneSignal?.User?.PushSubscription?.id || '';
+        const adoptSubId = (id) => {
+            if (!id || cloudSubId.value === id) return;
+            cloudSubId.value = id;
+            syncToCloud();
+            try { window.__sendHeartbeat?.(document.visibilityState === 'hidden' && !window.__keepAlivePlaying ? 'hidden' : 'visible'); } catch (e) {}
+        };
+        const waitForSubId = (ms = 12000) => new Promise((resolve) => {
+            if (readSubId()) return resolve(readSubId());
+            let done = false, iv, to;
+            const sub = window.OneSignal?.User?.PushSubscription;
+            const finish = (v) => {
+                if (done) return; done = true;
+                clearInterval(iv); clearTimeout(to);
+                try { sub && sub.removeEventListener('change', check); } catch (e) {}
+                resolve(v);
+            };
+            const check = () => { const v = readSubId(); if (v) finish(v); };
+            try { sub && sub.addEventListener('change', check); } catch (e) {}
+            iv = setInterval(check, 500);
+            to = setTimeout(() => finish(readSubId()), ms);
+        });
+        let __subWatchBound = false;
+        const bindSubscriptionWatch = () => {
+            if (__subWatchBound || !window.OneSignal?.User?.PushSubscription) return;
+            __subWatchBound = true;
+            try { window.OneSignal.User.PushSubscription.addEventListener('change', () => adoptSubId(readSubId())); } catch (e) {}
+            adoptSubId(readSubId());
+        };
+
         const initNotification = async () => {
             if (!('Notification' in window)) return;
             if (Notification.permission === 'denied') {
@@ -5762,13 +5799,16 @@ createApp({
 
             if (window.__oneSignalReady) {
                 try {
-                    const granted = await window.OneSignal.Notifications.requestPermission();
+                    bindSubscriptionWatch();
+                    if (Notification.permission !== 'granted') {
+                        await window.OneSignal.Notifications.requestPermission();
+                    }
                     notifPermStatus.value = Notification.permission;
-                    if (granted) {
+                    if (Notification.permission === 'granted') {
                         await window.OneSignal.User.PushSubscription.optIn().catch(() => {});
-                        console.log('[通知] ✅ OneSignal 订阅成功');
-                        cloudSubId.value = window.OneSignal?.User?.PushSubscription?.id || '';
-                        if (cloudSubId.value) syncToCloud();
+                        const id = await waitForSubId();
+                        console.log('[通知] OneSignal 订阅 ID:', id || '(未取得)');
+                        adoptSubId(id);
                         return;
                     }
                     return;
@@ -5789,6 +5829,14 @@ createApp({
         };
 
         window.addEventListener('onesignal-ready', () => initNotification());
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && window.__oneSignalReady && !readSubId()
+                && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+                bindSubscriptionWatch();
+                window.OneSignal.User.PushSubscription.optIn().catch(() => {});
+                waitForSubId(8000).then(adoptSubId);
+            }
+        });
 
         const inAppBanner = reactive({ show: false, title: '', body: '' });
         let inAppBannerTimer = null;
@@ -6322,10 +6370,29 @@ createApp({
 
         // 手动诊断：测试后台推送链路是否通（设置页按钮）
         const testPush = async () => {
-            const perm = (typeof Notification !== 'undefined') ? Notification.permission : 'unsupported';
+            const perm0 = (typeof Notification !== 'undefined') ? Notification.permission : 'unsupported';
+            if (perm0 === 'denied') { alert('通知权限已被拒绝。请到系统/浏览器的网站设置里把本站的通知改为“允许”，然后重试。'); return; }
+            if (perm0 === 'unsupported') { alert('当前浏览器不支持通知。iPhone 需 iOS 16.4 以上，并先“添加到主屏幕”再从桌面图标打开。'); return; }
+            // 没有订阅 ID 时，先在这次点击里重新走一遍授权/订阅，再等最多 12 秒
+            if (!planSubId()) { try { await initNotification(); } catch (e) {} }
+            const perm = Notification.permission;
             const sub = planSubId();
-            if (perm !== 'granted') { alert('通知权限未开启（当前：' + perm + '）。请在系统/浏览器设置里允许通知，iPhone 需先添加到主屏幕。'); return; }
-            if (!sub) { alert('还没有拿到推送订阅 ID。请稍等几秒，或关闭再重开设置里的“推送通知”开关后重试。'); return; }
+            if (!sub) {
+                let swInfo = '无';
+                try { const r = await navigator.serviceWorker.getRegistration('/'); swInfo = r ? ((r.active && r.active.scriptURL) || (r.installing ? '安装中' : r.waiting ? '等待中' : '未激活')) : '未注册'; } catch (e) {}
+                const lines = [
+                    '没有拿到推送订阅 ID，所以后台推送无法工作。诊断信息：',
+                    '· 通知权限：' + perm,
+                    '· OneSignal 脚本已加载：' + (window.OneSignal ? '是' : '否（可能被网络/广告拦截挡住）'),
+                    '· OneSignal 初始化：' + (window.__oneSignalReady ? '成功' : '未完成') + (window.__oneSignalError ? '（错误：' + window.__oneSignalError + '）' : ''),
+                    '· 已订阅(optedIn)：' + String(window.OneSignal?.User?.PushSubscription?.optedIn),
+                    '· Service Worker：' + swInfo,
+                    '· 从主屏幕打开：' + (isInstalledPWA ? '是' : '否') + (isIOS && !isInstalledPWA ? '（iPhone 必须从主屏幕图标打开）' : '')
+                ];
+                if (window.__oneSignalError) lines.push('提示：初始化错误常见原因是 OneSignal 后台里的 Site URL 和当前网址不一致，或 /OneSignalSDK.sw.js 无法访问。');
+                alert(lines.join('\n'));
+                return;
+            }
             try {
                 const res = await cloudFetch('/api/test-push', {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
